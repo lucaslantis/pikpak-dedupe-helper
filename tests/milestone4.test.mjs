@@ -16,6 +16,7 @@ import {
 } from "../src/dedupe-folders.js";
 import {
   detectDuplicateGroups,
+  computeLevenshteinDistance,
   computeGroupDismissKey,
   getGroupMemberIds,
   computeDeduplicatedRecoverableBytes,
@@ -799,6 +800,7 @@ test("headless mock-DOM boot test mounts dist/pikpak-dedupe-helper.user.js clean
     Set,
     Map,
     Uint8Array,
+    Int32Array,
     Math,
     Date,
     Number,
@@ -880,4 +882,161 @@ test("headless mock-DOM boot test mounts dist/pikpak-dedupe-helper.user.js clean
     (n) => n.tagName === "BUTTON" && n.textContent === "Not a Duplicate"
   );
   assert.equal(restoredDismissButtons.length, 1, "Restored group card should reappear");
+});
+
+test("banded Levenshtein exactness and large-scale (10k+ files + boilerplate folder hash) guardrails", () => {
+  // Reference unbanded O(N*M) Levenshtein DP
+  function naiveLevenshtein(a, b) {
+    const n = a.length;
+    const m = b.length;
+    const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+    for (let i = 0; i <= n; i += 1) dp[i][0] = i;
+    for (let j = 0; j <= m; j += 1) dp[0][j] = j;
+    for (let i = 1; i <= n; i += 1) {
+      for (let j = 1; j <= m; j += 1) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      }
+    }
+    return dp[n][m];
+  }
+
+  const pairs = [
+    ["", ""],
+    ["", "abc"],
+    ["abc", ""],
+    ["kitten", "sitting"],
+    ["flaw", "lawn"],
+    ["sunset concert live", "sunset concrt live"],
+    ["prefix_middle_a_suffix", "prefix_middle_b_suffix"],
+    ["abcdefghij", "abcdefghij"],
+    ["abcdefghij", "klmnopqrst"],
+    ["short", "a much longer string with spaces"],
+    ["东京电影2025", "东京电影2026"],
+    ["aaabbbccc", "aaaxxxccc"],
+  ];
+
+  for (const [a, b] of pairs) {
+    const expected = naiveLevenshtein(a, b);
+    assert.equal(computeLevenshteinDistance(a, b), expected, `Infinity bound mismatch for (${a}, ${b})`);
+    for (let maxAllowed = 0; maxAllowed <= 8; maxAllowed += 1) {
+      const actual = computeLevenshteinDistance(a, b, maxAllowed);
+      if (expected <= maxAllowed) {
+        assert.equal(
+          actual,
+          expected,
+          `Exact mismatch for (${a}, ${b}) with maxAllowed=${maxAllowed}`
+        );
+      } else {
+        assert.ok(
+          actual > maxAllowed,
+          `Expected > ${maxAllowed} for (${a}, ${b}), got ${actual}`
+        );
+      }
+    }
+  }
+
+  // Large-scale guardrail: 10,000+ files with noisy shared tokens + 300 folders sharing a boilerplate hash
+  const largeFiles = [];
+  let seq = 0;
+
+  // 300 folders each sharing a boilerplate promo hash + 1 unique file (should NOT cause O(F^2) blowup)
+  for (let f = 0; f < 300; f += 1) {
+    const pid = `pf_${f}`;
+    const dir = `/Series_${f}`;
+    largeFiles.push({
+      id: `id_${seq++}`,
+      parent_id: pid,
+      path: `${dir}/promo_intro.mp4`,
+      name: "promo_intro.mp4",
+      size: 50000,
+      hash: "h_boilerplate_promo",
+      duration: 15,
+    });
+    largeFiles.push({
+      id: `id_${seq++}`,
+      parent_id: pid,
+      path: `${dir}/unique_clip_${f}.mp4`,
+      name: `video_archive_unique_${f}.mp4`,
+      size: 1000000 + f * 100,
+      hash: `h_unique_folder_${f}`,
+      duration: 600 + f * 5,
+    });
+  }
+
+  // Add 1 genuine duplicate folder pair (/RealDupA <-> /RealDupB) that must still be detected
+  for (let k = 0; k < 3; k += 1) {
+    largeFiles.push({
+      id: `id_${seq++}`,
+      parent_id: "p_real_a",
+      path: `/RealDupA/movie_${k}.mp4`,
+      name: `real_dup_movie_${k}.mp4`,
+      size: 5000000 + k * 1000,
+      hash: `h_real_dup_${k}`,
+      duration: 3600 + k * 60,
+    });
+    largeFiles.push({
+      id: `id_${seq++}`,
+      parent_id: "p_real_b",
+      path: `/RealDupB/movie_${k}.mp4`,
+      name: `real_dup_movie_${k}.mp4`,
+      size: 5000000 + k * 1000,
+      hash: `h_real_dup_${k}`,
+      duration: 3600 + k * 60,
+    });
+  }
+
+  // Fill to 10,500 files with noisy shared tokens ("video", "archive", "collection")
+  while (largeFiles.length < 10500) {
+    const idx = largeFiles.length;
+    largeFiles.push({
+      id: `id_${seq++}`,
+      parent_id: `p_misc_${idx % 50}`,
+      path: `/Misc_${idx % 50}/video_archive_collection_item_${idx}.mp4`,
+      name: `video_archive_collection_item_${idx}.mp4`,
+      size: 2000000 + (idx % 997) * 1024,
+      hash: `h_misc_${idx}`,
+      duration: 120 + (idx % 3000) * 10,
+    });
+  }
+
+  // Add a Tier 4 typo pair that must still be detected cleanly
+  largeFiles.push({
+    id: "typo_1",
+    parent_id: "p_typo_1",
+    path: "/TypoA/interstellar_documentary_cut.mp4",
+    name: "interstellar_documentary_cut.mp4",
+    size: 8000000,
+    hash: "h_typo_1",
+    duration: 4200,
+  });
+  largeFiles.push({
+    id: "typo_2",
+    parent_id: "p_typo_2",
+    path: "/TypoB/interstellar_documntary_cut.mp4",
+    name: "interstellar_documntary_cut.mp4",
+    size: 7500000,
+    hash: "h_typo_2",
+    duration: 4210,
+  });
+
+  const t0 = Date.now();
+  const res = detectDuplicateGroups(largeFiles, { preset: "balanced" });
+  const elapsedMs = Date.now() - t0;
+
+  assert.ok(elapsedMs < 3000, `Expected 10.5k-file detection < 3000ms, took ${elapsedMs}ms`);
+  assert.equal(
+    res.folderGroups.some(
+      (fg) => fg.folderA.path === "/RealDupA" && fg.folderB.path === "/RealDupB"
+    ),
+    true,
+    "Expected genuine duplicate folder pair to be detected despite boilerplate hash cap"
+  );
+  assert.equal(
+    res.byTier.name.some(
+      (g) => g.items.some((i) => i.id === "typo_1") && g.items.some((i) => i.id === "typo_2")
+    ),
+    true,
+    "Expected Tier 4 typo pair to be detected"
+  );
 });

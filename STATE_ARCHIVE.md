@@ -1,1 +1,2 @@
 - **M2 (2026-12-25)**: Added `src/dedupe-engine.js`, `src/selection.js`, Quarantine `batchMove` + IndexedDB `receipts` + 1-Click Undo, `batchTrash`, grouped Shadow DOM review UI; 26/26 pass.
+- **M2.1 (2026-12-25)**: Hardened fuzzy grouping (bounded-span T3, anchor T4 + episode guard, T1 collapse, quarantine exclusion), progressive receipts, 404-resilient Undo, multi-tab IDB; 33/33 pass.

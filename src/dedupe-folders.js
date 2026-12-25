@@ -234,10 +234,12 @@ export function detectFolderDuplicates(
   }
 
   // Collect candidate pairs that share at least 1 hash
+  // Skip hyper-common boilerplate hashes (> 200 folders) to prevent O(F^2) Map blowup
+  const MAX_FOLDERS_PER_HASH = 200;
   const pairIntersection = new Map();
   const folderCount = eligibleFolders.length;
   for (const indices of hashToFolders.values()) {
-    if (indices.length < 2) continue;
+    if (indices.length < 2 || indices.length > MAX_FOLDERS_PER_HASH) continue;
     for (let a = 0; a < indices.length; a += 1) {
       const i = indices[a];
       for (let b = a + 1; b < indices.length; b += 1) {

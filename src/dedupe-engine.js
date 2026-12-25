@@ -259,6 +259,9 @@ export function computeTokenOverlap(tokensA, tokensB) {
   return union > 0 ? intersection / union : 0;
 }
 
+let engineLevPrev = null;
+let engineLevCurr = null;
+
 export function computeLevenshteinDistance(a, b, maxAllowed = Infinity) {
   if (a === b) return 0;
   const lenA = a.length;
@@ -267,37 +270,95 @@ export function computeLevenshteinDistance(a, b, maxAllowed = Infinity) {
   if (lenA === 0) return lenB;
   if (lenB === 0) return lenA;
 
-  // Ensure b is the shorter string for lower memory usage
-  let s1 = a;
-  let s2 = b;
-  if (lenA < lenB) {
-    s1 = b;
-    s2 = a;
+  // Trim common prefix
+  let start = 0;
+  const minLen = lenA < lenB ? lenA : lenB;
+  while (start < minLen && a.charCodeAt(start) === b.charCodeAt(start)) {
+    start += 1;
   }
 
-  const n = s1.length;
-  const m = s2.length;
-  let prev = new Array(m + 1);
-  let curr = new Array(m + 1);
-  for (let j = 0; j <= m; j += 1) prev[j] = j;
+  // Trim common suffix
+  let endA = lenA;
+  let endB = lenB;
+  while (endA > start && endB > start && a.charCodeAt(endA - 1) === b.charCodeAt(endB - 1)) {
+    endA -= 1;
+    endB -= 1;
+  }
+
+  const effA = endA - start;
+  const effB = endB - start;
+  if (effA === 0) return effB;
+  if (effB === 0) return effA;
+
+  const isFiniteMax = Number.isFinite(maxAllowed);
+  const bandLimit = isFiniteMax ? Math.floor(maxAllowed) : Infinity;
+  if (bandLimit <= 0) return maxAllowed + 1;
+
+  // Ensure s2 is the shorter effective slice for lower DP width
+  let s1 = a;
+  let s2 = b;
+  let n = effA;
+  let m = effB;
+  if (effA < effB) {
+    s1 = b;
+    s2 = a;
+    n = effB;
+    m = effA;
+  }
+
+  const needed = m + 1;
+  if (!engineLevPrev || engineLevPrev.length < needed) {
+    let cap = engineLevPrev ? engineLevPrev.length : 256;
+    while (cap < needed) cap *= 2;
+    engineLevPrev = new Int32Array(cap);
+    engineLevCurr = new Int32Array(cap);
+  }
+
+  let prev = engineLevPrev;
+  let curr = engineLevCurr;
+  const INF = isFiniteMax ? bandLimit + 1 : 0x3fffffff;
+
+  const initEnd = isFiniteMax && bandLimit < m ? bandLimit : m;
+  for (let j = 0; j <= initEnd; j += 1) prev[j] = j;
+  if (isFiniteMax && initEnd < m) prev[initEnd + 1] = INF;
 
   for (let i = 1; i <= n; i += 1) {
-    curr[0] = i;
-    let rowMin = curr[0];
-    const ch1 = s1.charCodeAt(i - 1);
-    for (let j = 1; j <= m; j += 1) {
-      const cost = ch1 === s2.charCodeAt(j - 1) ? 0 : 1;
-      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    const jMin = isFiniteMax && i - bandLimit > 1 ? i - bandLimit : 1;
+    const jMax = isFiniteMax && i + bandLimit < m ? i + bandLimit : m;
+
+    if (jMin === 1) {
+      curr[0] = i;
+    } else {
+      curr[jMin - 1] = INF;
+    }
+
+    let rowMin = jMin === 1 ? i : INF;
+    const ch1 = s1.charCodeAt(start + i - 1);
+
+    for (let j = jMin; j <= jMax; j += 1) {
+      const cost = ch1 === s2.charCodeAt(start + j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      let val = del < ins ? del : ins;
+      if (sub < val) val = sub;
       curr[j] = val;
       if (val < rowMin) rowMin = val;
     }
-    if (rowMin > maxAllowed) return maxAllowed + 1;
+
+    if (isFiniteMax && jMax < m) {
+      curr[jMax + 1] = INF;
+    }
+
+    if (rowMin > bandLimit) return maxAllowed + 1;
+
     const tmp = prev;
     prev = curr;
     curr = tmp;
   }
 
-  return prev[m];
+  const result = prev[m];
+  return result > maxAllowed ? maxAllowed + 1 : result;
 }
 
 export function computeNameSimilarity(normA, normB, minThreshold = 0) {
@@ -325,12 +386,22 @@ function areNameEntriesCompatible(a, b, activePreset) {
 
   if (a.norm === b.norm) return true;
 
-  // Quick token overlap check
-  const minTokens = Math.min(a.tokenSet.size, b.tokenSet.size);
-  const maxTokens = Math.max(a.tokenSet.size, b.tokenSet.size);
+  // Quick token overlap check (zero-allocation direct Set intersection)
+  const setA = a.tokenSet;
+  const setB = b.tokenSet;
+  const sizeA = setA.size;
+  const sizeB = setB.size;
+  const minTokens = sizeA < sizeB ? sizeA : sizeB;
+  const maxTokens = sizeA > sizeB ? sizeA : sizeB;
   if (maxTokens > 0 && minTokens / maxTokens >= activePreset.nameTokenOverlap) {
-    const overlap = computeTokenOverlap(a.tokens, b.tokens);
-    if (overlap >= activePreset.nameTokenOverlap) return true;
+    const smaller = sizeA <= sizeB ? setA : setB;
+    const larger = smaller === setA ? setB : setA;
+    let intersection = 0;
+    for (const tok of smaller) {
+      if (larger.has(tok)) intersection += 1;
+    }
+    const union = sizeA + sizeB - intersection;
+    if (union > 0 && intersection / union >= activePreset.nameTokenOverlap) return true;
   }
 
   // Prune Levenshtein when length ratio cannot reach threshold
@@ -740,7 +811,8 @@ export function detectDuplicateGroups(
     }
   }
 
-  const MAX_BUCKET_FANOUT = 400;
+  const MAX_BUCKET_FANOUT = 100;
+  const MAX_CANDIDATES_PER_ANCHOR = 120;
   const SORTED_WINDOW = 12;
   const nameAssigned = new Uint8Array(nameEntries.length);
   const nameGroups = [];
@@ -750,7 +822,7 @@ export function detectDuplicateGroups(
     const anchor = nameEntries[i];
     const candidateIndices = new Set();
 
-    // 1. Exact normalized-name bucket
+    // 1. Exact normalized-name bucket (uncapped)
     const sameNorm = exactNormMap.get(anchor.norm);
     if (sameNorm && sameNorm.length > 1) {
       for (const j of sameNorm) {
@@ -758,27 +830,38 @@ export function detectDuplicateGroups(
       }
     }
 
-    // 2. Sorted lexicographical local window (eliminates MAX_BUCKET_FANOUT blind spot)
+    // 2. Sorted lexicographical local window (uncapped; eliminates MAX_BUCKET_FANOUT blind spot)
     const windowEnd = Math.min(nameEntries.length, i + 1 + SORTED_WINDOW);
     for (let j = i + 1; j < windowEnd; j += 1) {
       if (!nameAssigned[j]) candidateIndices.add(j);
     }
 
-    // 3. Rare token buckets
+    const fuzzyCap = candidateIndices.size + MAX_CANDIDATES_PER_ANCHOR;
+
+    // 3. Rare token buckets (capped)
     for (const tok of anchor.tokenSet) {
+      if (candidateIndices.size >= fuzzyCap) break;
       const list = tokenToIndices.get(tok);
       if (!list || list.length < 2 || list.length > MAX_BUCKET_FANOUT) continue;
       for (const j of list) {
-        if (j > i && !nameAssigned[j]) candidateIndices.add(j);
+        if (j > i && !nameAssigned[j]) {
+          candidateIndices.add(j);
+          if (candidateIndices.size >= fuzzyCap) break;
+        }
       }
     }
 
-    // 4. Prefix buckets (for single-token typos)
-    const prefix = anchor.norm.slice(0, 3);
-    const pList = prefixBuckets.get(prefix);
-    if (pList && pList.length >= 2 && pList.length <= MAX_BUCKET_FANOUT) {
-      for (const j of pList) {
-        if (j > i && !nameAssigned[j]) candidateIndices.add(j);
+    // 4. Prefix buckets (for single-token typos; capped)
+    if (candidateIndices.size < fuzzyCap) {
+      const prefix = anchor.norm.slice(0, 3);
+      const pList = prefixBuckets.get(prefix);
+      if (pList && pList.length >= 2 && pList.length <= MAX_BUCKET_FANOUT) {
+        for (const j of pList) {
+          if (j > i && !nameAssigned[j]) {
+            candidateIndices.add(j);
+            if (candidateIndices.size >= fuzzyCap) break;
+          }
+        }
       }
     }
 

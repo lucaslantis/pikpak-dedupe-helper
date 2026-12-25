@@ -17,7 +17,7 @@ import {
   buildMoveReceipt,
   filterReceiptToMovedIds,
 } from "./cache-db.js";
-import { createThumbnailHasher } from "./dedupe-dhash.js";
+import { createThumbnailHasher, groupVisualDuplicates } from "./dedupe-dhash.js";
 import {
   normalizeProtectedFolderPrefix,
   normalizeProtectedFolders,
@@ -27,6 +27,9 @@ import {
   detectDuplicateGroups,
   computeGroupDismissKey,
   getGroupMemberIds,
+  toDismissedKeySet,
+  filterDismissedGroups,
+  computeDeduplicatedRecoverableBytes,
   sortDuplicateItems,
   filterDuplicateGroups,
   filterFolderGroups,
@@ -65,11 +68,13 @@ export function initApp() {
   let activePreviewController = null;
   let activePreviewFileId = null;
   let cachedFiles = [];
+  let lastScanMeta = null;
   let quarantineFolderId = "";
   let protectedFolders = [];
   let dismissedGroups = [];
   let currentPage = 1;
-  let detectionResult = detectDuplicateGroups([], { preset: "balanced" });
+  let rawDetectionResult = detectDuplicateGroups([], { preset: "balanced" });
+  let detectionResult = rawDetectionResult;
   let latestReceipt = null;
   let offendingGroupKeys = [];
 
@@ -84,16 +89,69 @@ export function initApp() {
     sortBy: "size",
   };
 
-  function runDetectionAndPruneSelection() {
-    detectionResult = detectDuplicateGroups(cachedFiles, {
-      preset: filterState.preset,
-      dhashThreshold: filterState.dhashThreshold,
-      visualDurationGuard: filterState.visualDurationGuard,
-      quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
-      excludeParentIds: quarantineFolderId ? [quarantineFolderId] : [],
-      protectedFolders,
-      dismissedGroups,
-    });
+  function yieldToUi() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  function applyLocationUpdatesInMemory(updates) {
+    if (!Array.isArray(updates) || updates.length === 0) return;
+    const updateMap = new Map(updates.map((u) => [u.id, u]));
+    for (let i = 0; i < cachedFiles.length; i += 1) {
+      const u = updateMap.get(cachedFiles[i].id);
+      if (u) {
+        cachedFiles[i] = {
+          ...cachedFiles[i],
+          parent_id: u.parent_id,
+          path: u.path,
+        };
+      }
+    }
+  }
+
+  function removeFilesInMemory(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    const idSet = new Set(ids);
+    cachedFiles = cachedFiles.filter((f) => !idSet.has(f.id));
+  }
+
+  function applyDismissedAndProtectedView() {
+    const dismissedKeySet = toDismissedKeySet(dismissedGroups);
+    const activeExact = filterDismissedGroups(rawDetectionResult.byTier.exact, dismissedKeySet);
+    const activeVisual = filterDismissedGroups(rawDetectionResult.byTier.visual, dismissedKeySet);
+    const activeDuration = filterDismissedGroups(
+      rawDetectionResult.byTier.duration,
+      dismissedKeySet
+    );
+    const activeName = filterDismissedGroups(rawDetectionResult.byTier.name, dismissedKeySet);
+    const activeFolders = filterDismissedGroups(
+      rawDetectionResult.folderGroups || [],
+      dismissedKeySet
+    );
+    const groups = [...activeExact, ...activeVisual, ...activeDuration, ...activeName];
+
+    detectionResult = {
+      preset: rawDetectionResult.preset,
+      groups,
+      folderGroups: activeFolders,
+      byTier: {
+        exact: activeExact,
+        visual: activeVisual,
+        duration: activeDuration,
+        name: activeName,
+        folders: activeFolders,
+      },
+      stats: {
+        totalFiles: rawDetectionResult.stats.totalFiles,
+        totalGroups: groups.length,
+        exactGroups: activeExact.length,
+        visualGroups: activeVisual.length,
+        durationGroups: activeDuration.length,
+        nameGroups: activeName.length,
+        folderGroups: activeFolders.length,
+        recoverableBytes: computeDeduplicatedRecoverableBytes(groups, { protectedFolders }),
+      },
+    };
+
     const groupIdSet = new Set();
     for (const group of detectionResult.groups) {
       for (const item of group.items) {
@@ -102,6 +160,19 @@ export function initApp() {
     }
     selection.pruneToValidIds(groupIdSet);
     selection.deselectProtected(cachedFiles, protectedFolders);
+  }
+
+  function runDetectionAndPruneSelection() {
+    rawDetectionResult = detectDuplicateGroups(cachedFiles, {
+      preset: filterState.preset,
+      dhashThreshold: filterState.dhashThreshold,
+      visualDurationGuard: filterState.visualDurationGuard,
+      quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+      excludeParentIds: quarantineFolderId ? [quarantineFolderId] : [],
+      protectedFolders,
+      dismissedGroups: [],
+    });
+    applyDismissedAndProtectedView();
   }
 
   function getVisibleGroups() {
@@ -166,7 +237,20 @@ export function initApp() {
     });
   }
 
-  async function recomputeFromCache(ui) {
+  async function recomputeFromMemory(ui, { statusMessage = "" } = {}) {
+    ui.setCacheCount(cachedFiles.length, lastScanMeta);
+    if (cachedFiles.length > 0) {
+      ui.setStatus(`Analyzing ${cachedFiles.length} cached files...`);
+      await yieldToUi();
+    }
+    runDetectionAndPruneSelection();
+    renderReviewState(ui);
+    if (statusMessage) {
+      ui.setStatus(statusMessage);
+    }
+  }
+
+  async function recomputeFromCache(ui, { statusMessage = "" } = {}) {
     try {
       const [files, lastScan, receipt, storedQuarantineId, storedProtected, storedDismissed] =
         await Promise.all([
@@ -178,14 +262,27 @@ export function initApp() {
           cacheDb.getDismissedGroups(),
         ]);
       cachedFiles = files;
+      lastScanMeta = lastScan;
       latestReceipt = receipt;
       quarantineFolderId = typeof storedQuarantineId === "string" ? storedQuarantineId : "";
       protectedFolders = normalizeProtectedFolders(storedProtected);
       dismissedGroups = Array.isArray(storedDismissed) ? storedDismissed : [];
       ui.setCacheCount(files.length, lastScan);
 
+      if (files.length > 0) {
+        ui.setStatus(`Analyzing ${files.length} cached files...`);
+        await yieldToUi();
+      }
+
       runDetectionAndPruneSelection();
       renderReviewState(ui);
+      if (statusMessage) {
+        ui.setStatus(statusMessage);
+      } else if (files.length > 0) {
+        ui.setStatus(
+          `Ready: analyzed ${files.length} cached files (${detectionResult.stats.totalGroups} duplicate groups).`
+        );
+      }
     } catch (err) {
       ui.setStatus(`Cache read warning: ${err.message}`);
     }
@@ -214,6 +311,7 @@ export function initApp() {
     let plannedReceipt = null;
     let movedIds = [];
     let quarantineFolder = null;
+    let finalStatus = "";
 
     try {
       quarantineFolder = await findOrCreateQuarantineFolder({
@@ -272,15 +370,15 @@ export function initApp() {
             path: `/${quarantineFolder.name}/${item.name}`,
           }));
         await cacheDb.updateFilesLocation(locationUpdates);
+        applyLocationUpdatesInMemory(locationUpdates);
         for (const id of movedIds) selection.setSelected(id, false);
       }
 
       ui.hideAuthPause();
-      ui.setStatus(
-        moveRes.cancelled
-          ? `Quarantine cancelled after moving ${movedIds.length}/${selectedItems.length} files. Undo receipt updated to moved files only.`
-          : `Quarantined ${movedIds.length} files to ${quarantineFolder.name}. 1-Click Undo is ready.`
-      );
+      finalStatus = moveRes.cancelled
+        ? `Quarantine cancelled after moving ${movedIds.length}/${selectedItems.length} files. Undo receipt updated to moved files only.`
+        : `Quarantined ${movedIds.length} files to ${quarantineFolder.name}. 1-Click Undo is ready.`;
+      ui.setStatus(finalStatus);
     } catch (err) {
       movedIds = Array.isArray(err.movedIds) ? err.movedIds : movedIds;
       const isNetworkMidFlight = (!err || !err.status || err.status === 0) && err?.name !== "AbortError";
@@ -301,24 +399,28 @@ export function initApp() {
       }
       if (movedIds.length > 0 && quarantineFolder) {
         const movedSet = new Set(movedIds);
-        await cacheDb.updateFilesLocation(
-          selectedItems
-            .filter((item) => movedSet.has(item.id))
-            .map((item) => ({
-              id: item.id,
-              parent_id: quarantineFolder.id,
-              path: `/${quarantineFolder.name}/${item.name}`,
-            }))
-        );
+        const locationUpdates = selectedItems
+          .filter((item) => movedSet.has(item.id))
+          .map((item) => ({
+            id: item.id,
+            parent_id: quarantineFolder.id,
+            path: `/${quarantineFolder.name}/${item.name}`,
+          }));
+        await cacheDb.updateFilesLocation(locationUpdates);
+        applyLocationUpdatesInMemory(locationUpdates);
         for (const id of movedIds) selection.setSelected(id, false);
       }
-      ui.setStatus(
-        `Quarantine failed after ${movedIds.length} files: ${err && err.message ? err.message : String(err)}`
-      );
+      finalStatus = `Quarantine failed after ${movedIds.length} files: ${err && err.message ? err.message : String(err)}`;
+      ui.setStatus(finalStatus);
     } finally {
       activeActionController = null;
       ui.setActionRunning(false);
-      await recomputeFromCache(ui);
+      try {
+        latestReceipt = await cacheDb.getLatestReceipt();
+      } catch (_err) {
+        // Keep previous receipt if meta read fails
+      }
+      await recomputeFromMemory(ui, { statusMessage: finalStatus });
     }
   }
 
@@ -329,6 +431,7 @@ export function initApp() {
     ui.setStatus(`Moving ${selectedItems.length} files to PikPak Trash...`);
 
     let trashedIds = [];
+    let finalStatus = "";
     try {
       const res = await batchTrashFiles({
         apiBase,
@@ -352,27 +455,27 @@ export function initApp() {
       trashedIds = res.trashedIds;
       if (trashedIds.length > 0) {
         await cacheDb.removeFilesByIds(trashedIds);
+        removeFilesInMemory(trashedIds);
         for (const id of trashedIds) selection.setSelected(id, false);
       }
       ui.hideAuthPause();
-      ui.setStatus(
-        res.cancelled
-          ? `Move to Trash cancelled after ${trashedIds.length}/${selectedItems.length} files.`
-          : `Moved ${trashedIds.length} files to PikPak Trash.`
-      );
+      finalStatus = res.cancelled
+        ? `Move to Trash cancelled after ${trashedIds.length}/${selectedItems.length} files.`
+        : `Moved ${trashedIds.length} files to PikPak Trash.`;
+      ui.setStatus(finalStatus);
     } catch (err) {
       trashedIds = Array.isArray(err.trashedIds) ? err.trashedIds : trashedIds;
       if (trashedIds.length > 0) {
         await cacheDb.removeFilesByIds(trashedIds);
+        removeFilesInMemory(trashedIds);
         for (const id of trashedIds) selection.setSelected(id, false);
       }
-      ui.setStatus(
-        `Move to Trash failed after ${trashedIds.length} files: ${err && err.message ? err.message : String(err)}`
-      );
+      finalStatus = `Move to Trash failed after ${trashedIds.length} files: ${err && err.message ? err.message : String(err)}`;
+      ui.setStatus(finalStatus);
     } finally {
       activeActionController = null;
       ui.setActionRunning(false);
-      await recomputeFromCache(ui);
+      await recomputeFromMemory(ui, { statusMessage: finalStatus });
     }
   }
 
@@ -389,6 +492,7 @@ export function initApp() {
     ui.setStatus(`Undoing ${receiptToUndo.receiptId} (${receiptToUndo.items.length} files)...`);
 
     let restoredIds = [];
+    let finalStatus = "";
     try {
       const res = await undoMoveReceipt({
         apiBase,
@@ -421,6 +525,7 @@ export function initApp() {
         }));
       if (updates.length > 0) {
         await cacheDb.updateFilesLocation(updates);
+        applyLocationUpdatesInMemory(updates);
       }
 
       if (res.failedIds.length === 0) {
@@ -433,31 +538,26 @@ export function initApp() {
 
       ui.hideAuthPause();
       if (res.cancelled) {
-        ui.setStatus(
-          `Undo cancelled after restoring ${restoredIds.length}/${receiptToUndo.items.length} files.`
-        );
+        finalStatus = `Undo cancelled after restoring ${restoredIds.length}/${receiptToUndo.items.length} files.`;
       } else if (Array.isArray(res.failedGroups) && res.failedGroups.length > 0) {
-        ui.setStatus(
-          `Undo restored ${restoredIds.length} files; ${res.failedIds.length} file(s) stayed in quarantine because ${res.failedGroups.length} original folder(s) were deleted (HTTP 404).`
-        );
+        finalStatus = `Undo restored ${restoredIds.length} files; ${res.failedIds.length} file(s) stayed in quarantine because ${res.failedGroups.length} original folder(s) were deleted (HTTP 404).`;
       } else {
-        ui.setStatus(
-          `Undo complete: restored ${restoredIds.length} files to their original folders.`
-        );
+        finalStatus = `Undo complete: restored ${restoredIds.length} files to their original folders.`;
       }
+      ui.setStatus(finalStatus);
     } catch (err) {
       restoredIds = Array.isArray(err.restoredIds) ? err.restoredIds : restoredIds;
       const restoredSet = new Set(restoredIds);
       if (restoredIds.length > 0) {
-        await cacheDb.updateFilesLocation(
-          receiptToUndo.items
-            .filter((it) => restoredSet.has(it.id))
-            .map((it) => ({
-              id: it.id,
-              parent_id: it.original_parent_id || "",
-              path: it.original_path || `/${it.name}`,
-            }))
-        );
+        const updates = receiptToUndo.items
+          .filter((it) => restoredSet.has(it.id))
+          .map((it) => ({
+            id: it.id,
+            parent_id: it.original_parent_id || "",
+            path: it.original_path || `/${it.name}`,
+          }));
+        await cacheDb.updateFilesLocation(updates);
+        applyLocationUpdatesInMemory(updates);
         const remainingIds = receiptToUndo.items
           .map((it) => it.id)
           .filter((id) => !restoredSet.has(id));
@@ -469,13 +569,17 @@ export function initApp() {
           );
         }
       }
-      ui.setStatus(
-        `Undo failed after restoring ${restoredIds.length} files: ${err && err.message ? err.message : String(err)}`
-      );
+      finalStatus = `Undo failed after restoring ${restoredIds.length} files: ${err && err.message ? err.message : String(err)}`;
+      ui.setStatus(finalStatus);
     } finally {
       activeActionController = null;
       ui.setActionRunning(false);
-      await recomputeFromCache(ui);
+      try {
+        latestReceipt = await cacheDb.getLatestReceipt();
+      } catch (_err) {
+        // Keep previous receipt if meta read fails
+      }
+      await recomputeFromMemory(ui, { statusMessage: finalStatus });
     }
   }
 
@@ -740,7 +844,7 @@ export function initApp() {
       const next = normalizeProtectedFolders([...protectedFolders, clean]);
       try {
         protectedFolders = await cacheDb.setProtectedFolders(next);
-        runDetectionAndPruneSelection();
+        applyDismissedAndProtectedView();
         renderReviewState(ui);
         ui.setStatus(`Protected folder added: ${clean} (files inside are now locked from auto-selection).`);
       } catch (err) {
@@ -752,7 +856,7 @@ export function initApp() {
       const next = protectedFolders.filter((p) => p.toLowerCase() !== targetLower);
       try {
         protectedFolders = await cacheDb.setProtectedFolders(next);
-        runDetectionAndPruneSelection();
+        applyDismissedAndProtectedView();
         renderReviewState(ui);
         ui.setStatus(`Removed protected folder: ${folderPath}`);
       } catch (err) {
@@ -776,7 +880,7 @@ export function initApp() {
       const next = [...dismissedGroups.filter((d) => d.key !== key), entry];
       try {
         dismissedGroups = await cacheDb.setDismissedGroups(next);
-        runDetectionAndPruneSelection();
+        applyDismissedAndProtectedView();
         renderReviewState(ui);
         ui.setStatus(`Marked as Not a Duplicate: ${entry.label}`);
       } catch (err) {
@@ -789,7 +893,7 @@ export function initApp() {
       const next = dismissedGroups.filter((d) => d.key !== targetKey);
       try {
         dismissedGroups = await cacheDb.setDismissedGroups(next);
-        runDetectionAndPruneSelection();
+        applyDismissedAndProtectedView();
         renderReviewState(ui);
         ui.setStatus("Restored dismissed group back into duplicate review.");
       } catch (err) {
@@ -800,7 +904,7 @@ export function initApp() {
       if (dismissedGroups.length === 0) return;
       try {
         dismissedGroups = await cacheDb.setDismissedGroups([]);
-        runDetectionAndPruneSelection();
+        applyDismissedAndProtectedView();
         renderReviewState(ui);
         ui.setStatus("Restored all dismissed groups.");
       } catch (err) {
@@ -889,6 +993,10 @@ export function initApp() {
       }
 
       const fileIndexById = new Map(cachedFiles.map((f) => [f.id, f]));
+      const HASH_REFRESH_INTERVAL_MS = 5000;
+      let lastVisualRefreshAt = Date.now();
+      let finalHashStatus = "";
+
       activeHasher = createThumbnailHasher({
         files: cachedFiles,
         concurrency: 3,
@@ -898,8 +1006,32 @@ export function initApp() {
             const existing = fileIndexById.get(entry.id);
             if (existing) existing.dhash = entry.dhash;
           }
-          runDetectionAndPruneSelection();
-          renderReviewState(ui);
+          // Throttle live refresh to Tier 2 visual groups only (avoid re-running full 70k-file 4-tier + folder scan per batch)
+          const now = Date.now();
+          if (now - lastVisualRefreshAt >= HASH_REFRESH_INTERVAL_MS) {
+            lastVisualRefreshAt = now;
+            const visualGroups = groupVisualDuplicates(cachedFiles, {
+              preset: filterState.preset,
+              maxDistance: filterState.dhashThreshold,
+              durationGuard: filterState.visualDurationGuard,
+              quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+              excludeParentIds: quarantineFolderId ? [quarantineFolderId] : [],
+            }).sort(
+              (a, b) =>
+                b.recoverableBytes - a.recoverableBytes ||
+                b.count - a.count ||
+                a.key.localeCompare(b.key)
+            );
+            rawDetectionResult = {
+              ...rawDetectionResult,
+              byTier: {
+                ...rawDetectionResult.byTier,
+                visual: visualGroups,
+              },
+            };
+            applyDismissedAndProtectedView();
+            renderReviewState(ui);
+          }
         },
         onProgress(progress) {
           ui.setHashState(progress.state);
@@ -922,19 +1054,17 @@ export function initApp() {
           skipped: res.skipped,
           failed: res.failed,
         });
-        ui.setStatus(
-          res.cancelled
-            ? `Thumbnail hashing cancelled: ${res.hashed} newly hashed, ${res.cached} cached, ${res.failed} failed.`
-            : `Thumbnail hashing complete: ${res.hashed} newly hashed, ${res.cached} cached, ${res.skipped} skipped, ${res.failed} failed.`
-        );
+        finalHashStatus = res.cancelled
+          ? `Thumbnail hashing cancelled: ${res.hashed} newly hashed, ${res.cached} cached, ${res.failed} failed.`
+          : `Thumbnail hashing complete: ${res.hashed} newly hashed, ${res.cached} cached, ${res.skipped} skipped, ${res.failed} failed.`;
+        ui.setStatus(finalHashStatus);
       } catch (err) {
         ui.setHashState("idle");
-        ui.setStatus(
-          `Thumbnail hashing failed: ${err && err.message ? err.message : String(err)}`
-        );
+        finalHashStatus = `Thumbnail hashing failed: ${err && err.message ? err.message : String(err)}`;
+        ui.setStatus(finalHashStatus);
       } finally {
         activeHasher = null;
-        await recomputeFromCache(ui);
+        await recomputeFromMemory(ui, { statusMessage: finalHashStatus });
       }
     },
     onPauseHashing() {
