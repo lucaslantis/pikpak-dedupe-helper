@@ -37,6 +37,15 @@ import {
   buildCacheExport,
   validateAndParseCacheImport,
 } from "../src/cache-db.js";
+import {
+  isFolderLiveEmpty,
+  findEmptyFolderIds,
+  batchMoveFiles,
+} from "../src/api.js";
+import {
+  collectEmptyFolderCandidates,
+  trashVerifiedEmptyFolders,
+} from "../src/main.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -1284,4 +1293,183 @@ test("Auto-Select T1 (This Page) selects only Exact (T1) duplicates on the activ
   assert.equal(mgr.isSelected("p1_name_b"), false);
   assert.equal(mgr.isSelected("p1_dur_b"), false);
   assert.equal(mgr.isSelected("p2_op_big"), false, "Page 2 selection must be cleared when selecting Page 1");
+});
+
+test("Trash empty folders after Delete: live-verifies emptiness (files: [] trashed, non-empty/subfolder kept, fail-safe on error), skips root/protected/quarantine, and never runs on Quarantine", async () => {
+  const apiBase = "https://api-drive.mypikpak.com";
+  const mockStorage = {
+    length: 1,
+    key: (i) => (i === 0 ? "credentials_test" : null),
+    getItem: (k) =>
+      k === "credentials_test" ? JSON.stringify({ access_token: "tok_test", token_type: "Bearer" }) : null,
+  };
+  const noSleep = async () => {};
+
+  // 1. Candidate filtering: skips root "", quarantineFolderId, /_Duplicates_Review, and protected folders
+  const candidates = collectEmptyFolderCandidates(
+    [
+      { id: "f_root", parent_id: "", path: "/root_clip.mp4", name: "root_clip.mp4" },
+      { id: "f_qid", parent_id: "quar_folder_id", path: "/CustomQ/a.mp4", name: "a.mp4" },
+      { id: "f_qpath", parent_id: "p_qpath", path: "/_Duplicates_Review/b.mp4", name: "b.mp4" },
+      { id: "f_qsub", parent_id: "p_qsub", path: "/_Duplicates_Review/sub/c.mp4", name: "c.mp4" },
+      { id: "f_prot", parent_id: "p_prot", path: "/Favorites/keep/d.mp4", name: "d.mp4" },
+      { id: "f_empty_1", parent_id: "p_empty", path: "/TempA/e1.mp4", name: "e1.mp4" },
+      { id: "f_empty_2", parent_id: "p_empty", path: "/TempA/e2.mp4", name: "e2.mp4" },
+      { id: "f_nonempty", parent_id: "p_has_file", path: "/TempB/n1.mp4", name: "n1.mp4" },
+      { id: "f_subfolder", parent_id: "p_has_sub", path: "/TempC/s1.mp4", name: "s1.mp4" },
+    ],
+    {
+      quarantineFolderId: "quar_folder_id",
+      protectedFolders: ["/Favorites"],
+    }
+  );
+  assert.deepEqual(
+    candidates.map((c) => c.parentId),
+    ["p_empty", "p_has_file", "p_has_sub"]
+  );
+
+  // 2. Live API verification + batchTrashFiles only for verified-empty folders
+  const fetchCalls = [];
+  const trashedPayloads = [];
+  const mockFetch = async (url, init = {}) => {
+    fetchCalls.push({ url, method: init.method || "GET", body: init.body || null });
+    if (url.includes("/drive/v1/files:batchTrash")) {
+      const parsed = JSON.parse(init.body);
+      trashedPayloads.push(parsed.ids);
+      return { status: 200, ok: true, json: async () => ({}) };
+    }
+    const parsedUrl = new URL(url);
+    const parentId = parsedUrl.searchParams.get("parent_id");
+    const limit = parsedUrl.searchParams.get("limit");
+    const filters = JSON.parse(parsedUrl.searchParams.get("filters") || "{}");
+
+    // Must query limit=1 with trashed:false and WITHOUT phase:PHASE_TYPE_COMPLETE
+    assert.equal(limit, "1");
+    assert.deepEqual(filters, { trashed: { eq: false } });
+    assert.equal(Object.prototype.hasOwnProperty.call(filters, "phase"), false);
+
+    if (parentId === "p_empty") {
+      return { status: 200, ok: true, json: async () => ({ files: [] }) };
+    }
+    if (parentId === "p_has_file") {
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({ files: [{ id: "remaining_file", kind: "drive#file" }] }),
+      };
+    }
+    if (parentId === "p_has_sub") {
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({ files: [{ id: "remaining_sub", kind: "drive#folder" }] }),
+      };
+    }
+    return { status: 500, ok: false, json: async () => ({ error: "server_error" }) };
+  };
+
+  const statuses = [];
+  const res = await trashVerifiedEmptyFolders({
+    apiBase,
+    trashedItems: [
+      { id: "f_root", parent_id: "", path: "/root_clip.mp4", name: "root_clip.mp4" },
+      { id: "f_qid", parent_id: "quar_folder_id", path: "/CustomQ/a.mp4", name: "a.mp4" },
+      { id: "f_qpath", parent_id: "p_qpath", path: "/_Duplicates_Review/b.mp4", name: "b.mp4" },
+      { id: "f_prot", parent_id: "p_prot", path: "/Favorites/d.mp4", name: "d.mp4" },
+      { id: "f_empty", parent_id: "p_empty", path: "/TempA/e1.mp4", name: "e1.mp4" },
+      { id: "f_has_file", parent_id: "p_has_file", path: "/TempB/n1.mp4", name: "n1.mp4" },
+      { id: "f_has_sub", parent_id: "p_has_sub", path: "/TempC/s1.mp4", name: "s1.mp4" },
+    ],
+    quarantineFolderId: "quar_folder_id",
+    protectedFolders: ["/Favorites"],
+    fetchFn: mockFetch,
+    getLocalStorage: () => mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: noSleep,
+    onStatus: (msg) => statuses.push(msg),
+  });
+
+  assert.equal(res.candidateCount, 3);
+  assert.deepEqual(res.trashedFolderIds, ["p_empty"]);
+  assert.equal(res.keptNonEmptyCount, 2);
+  assert.equal(res.cancelled, false);
+  assert.deepEqual(trashedPayloads, [["p_empty"]]);
+  assert.ok(statuses.some((s) => s.includes("Checking 3 folder(s) for emptiness")));
+
+  // Protected, root, and quarantine folders must NEVER even be queried
+  const queriedParents = fetchCalls
+    .filter((c) => c.method === "GET")
+    .map((c) => new URL(c.url).searchParams.get("parent_id"));
+  assert.deepEqual(queriedParents, ["p_empty", "p_has_file", "p_has_sub"]);
+
+  // 3. Fail-safe checks on isFolderLiveEmpty / findEmptyFolderIds (empty id, HTTP != 200, network error)
+  assert.equal(
+    await isFolderLiveEmpty({
+      apiBase,
+      folderId: "",
+      fetchFn: mockFetch,
+      getLocalStorage: () => mockStorage,
+      getSessionStorage: () => null,
+    }),
+    false
+  );
+  assert.equal(
+    await isFolderLiveEmpty({
+      apiBase,
+      folderId: "p_err",
+      fetchFn: mockFetch,
+      getLocalStorage: () => mockStorage,
+      getSessionStorage: () => null,
+      maxRetries: 0,
+      sleepFn: noSleep,
+    }),
+    false
+  );
+  const non200Res = await findEmptyFolderIds({
+    apiBase,
+    folderIds: ["p_204"],
+    fetchFn: async () => ({ status: 204, ok: true, json: async () => ({ files: [] }) }),
+    getLocalStorage: () => mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: noSleep,
+  });
+  assert.deepEqual(non200Res.emptyIds, []);
+  assert.deepEqual(non200Res.nonEmptyIds, ["p_204"]);
+
+  // 4. Quarantine flow (batchMoveFiles + executeQuarantineMove source invariant) NEVER calls batchTrash
+  const moveCalls = [];
+  await batchMoveFiles({
+    apiBase,
+    ids: ["f_empty"],
+    targetParentId: "quar_folder_id",
+    fetchFn: async (url, init = {}) => {
+      moveCalls.push({ url, method: init.method });
+      return { status: 200, ok: true, json: async () => ({}) };
+    },
+    getLocalStorage: () => mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: noSleep,
+  });
+  assert.equal(moveCalls.length, 1);
+  assert.match(moveCalls[0].url, /\/drive\/v1\/files:batchMove$/);
+  assert.equal(
+    moveCalls.some((c) => c.url.includes("batchTrash")),
+    false,
+    "Quarantine move must never call batchTrash"
+  );
+
+  // Verify executeQuarantineMove in src/main.js does not invoke trashVerifiedEmptyFolders or batchTrashFiles
+  const mainSrc = fs.readFileSync(path.join(rootDir, "src", "main.js"), "utf8");
+  const qFnMatch = /async function executeQuarantineMove\([\s\S]*?(?=\n  async function executeBatchTrash)/m.exec(
+    mainSrc
+  );
+  assert.ok(qFnMatch, "Expected executeQuarantineMove in src/main.js");
+  assert.doesNotMatch(
+    qFnMatch[0],
+    /trashVerifiedEmptyFolders|findEmptyFolderIds|batchTrashFiles/,
+    "Quarantine flow must never trash empty folders"
+  );
 });

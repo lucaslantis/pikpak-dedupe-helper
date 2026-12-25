@@ -52,6 +52,10 @@ export const LIST_FILTERS_JSON = JSON.stringify({
   trashed: { eq: false },
 });
 
+export const LIVE_EMPTY_FOLDER_FILTERS_JSON = JSON.stringify({
+  trashed: { eq: false },
+});
+
 export function resolveApiBase(hostname) {
   if (typeof hostname !== "string" || !hostname) return null;
   return ALLOWED_API_HOSTS.get(hostname.trim().toLowerCase()) || null;
@@ -845,6 +849,7 @@ async function requestPikPakJsonWithRecovery({
   url,
   method = "GET",
   body = null,
+  expectedStatus = null,
   fetchFn = resolveDefaultFetch(),
   getLocalStorage = () => resolveDefaultStorage("localStorage"),
   getSessionStorage = () => resolveDefaultStorage("sessionStorage"),
@@ -968,7 +973,7 @@ async function requestPikPakJsonWithRecovery({
       continue;
     }
 
-    if (response.ok === false) {
+    if (response.ok === false || (expectedStatus !== null && status !== expectedStatus)) {
       const err = new Error(
         `PikPak API ${method} failed with HTTP ${status}${
           payload && payload.error ? ` (${payload.error})` : ""
@@ -1488,5 +1493,153 @@ export async function fetchFileDetail(options = {}) {
     streamUrl: mediaInfo.streamUrl,
     streams: mediaInfo.streams,
     thumbnailUrl: mediaInfo.thumbnailUrl,
+  };
+}
+
+/**
+ * Live-verifies via PikPak API whether a folder has 0 remaining non-trashed children
+ * (omitting phase=PHASE_TYPE_COMPLETE so subfolders and pending downloads count as non-empty).
+ * Fail-safe: returns true ONLY on HTTP 200 with Array.isArray(data.files) && data.files.length === 0.
+ */
+export async function isFolderLiveEmpty(options = {}) {
+  const {
+    apiBase,
+    folderId,
+    fetchFn,
+    getLocalStorage,
+    getSessionStorage,
+    maxRetries,
+    maxAuthRetries,
+    baseBackoffMs,
+    maxBackoffMs,
+    sleepFn,
+    controller,
+    onRetry,
+    onAuthPause,
+  } = options;
+
+  const cleanBase = typeof apiBase === "string" ? apiBase.trim().replace(/\/+$/, "") : "";
+  if (!ALLOWED_API_BASES.has(cleanBase)) return false;
+
+  const cleanId = typeof folderId === "string" ? folderId.trim() : "";
+  if (!cleanId) return false;
+
+  const url = `${cleanBase}/drive/v1/files?parent_id=${encodeURIComponent(cleanId)}&limit=1&filters=${encodeURIComponent(LIVE_EMPTY_FOLDER_FILTERS_JSON)}`;
+
+  try {
+    const data = await requestPikPakJsonWithRecovery({
+      apiBase: cleanBase,
+      url,
+      method: "GET",
+      expectedStatus: 200,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      maxAuthRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+    });
+    return Boolean(data && Array.isArray(data.files) && data.files.length === 0);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks a list of candidate folder IDs live via PikPak API and partitions them into
+ * verified-empty vs non-empty (fail-safe on errors or cancellation).
+ */
+export async function findEmptyFolderIds(options = {}) {
+  const {
+    apiBase,
+    folderIds = [],
+    fetchFn,
+    getLocalStorage,
+    getSessionStorage,
+    maxRetries,
+    maxAuthRetries,
+    baseBackoffMs,
+    maxBackoffMs,
+    sleepFn,
+    controller,
+    onProgress = null,
+    onRetry,
+    onAuthPause,
+  } = options;
+
+  const uniqueIds = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(folderIds) ? folderIds : []) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    uniqueIds.push(id);
+  }
+
+  const activeController = controller || createActionController();
+  const emptyIds = [];
+  const nonEmptyIds = [];
+  let cancelled = false;
+
+  for (let i = 0; i < uniqueIds.length; i += 1) {
+    if (activeController.signal.aborted || activeController.getState() === "cancelled") {
+      cancelled = true;
+      break;
+    }
+    const folderId = uniqueIds[i];
+    if (typeof onProgress === "function") {
+      onProgress({
+        checked: i,
+        total: uniqueIds.length,
+        folderId,
+        emptyCount: emptyIds.length,
+      });
+    }
+    const empty = await isFolderLiveEmpty({
+      apiBase,
+      folderId,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      maxAuthRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller: activeController,
+      onRetry,
+      onAuthPause,
+    });
+    if (activeController.signal.aborted || activeController.getState() === "cancelled") {
+      cancelled = true;
+      break;
+    }
+    if (empty) {
+      emptyIds.push(folderId);
+    } else {
+      nonEmptyIds.push(folderId);
+    }
+  }
+
+  if (!cancelled && typeof onProgress === "function") {
+    onProgress({
+      checked: uniqueIds.length,
+      total: uniqueIds.length,
+      folderId: "",
+      emptyCount: emptyIds.length,
+    });
+  }
+
+  return {
+    emptyIds,
+    nonEmptyIds,
+    checkedCount: emptyIds.length + nonEmptyIds.length,
+    total: uniqueIds.length,
+    cancelled,
   };
 }

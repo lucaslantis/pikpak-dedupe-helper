@@ -708,6 +708,19 @@ const SHADOW_STYLES = `
   color: #c9d1d9;
   line-height: 1.5;
 }
+.ppd-confirm-note {
+  display: none;
+  background: rgba(210, 153, 34, 0.14);
+  border: 1px solid #d29922;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: #f2cc60;
+  line-height: 1.45;
+}
+.ppd-confirm-note.visible {
+  display: block;
+}
 .ppd-lock-alert {
   display: none;
   background: rgba(248, 81, 73, 0.14);
@@ -1500,12 +1513,29 @@ export function createShadowUI({
     onClick: () => onDownloadReceipt(),
   });
 
+  const trashEmptyFoldersCheckbox = createEl(doc, "input", {
+    type: "checkbox",
+    checked: false,
+  });
+
+  const trashEmptyFoldersToggle = createEl(
+    doc,
+    "label",
+    {
+      className: "ppd-check-label",
+      title:
+        "Verifies via PikPak API that affected folders have 0 remaining files/subfolders before trashing them",
+    },
+    [trashEmptyFoldersCheckbox, "Trash empty folders after Delete"]
+  );
+
   const trashBtn = createEl(doc, "button", {
     className: "ppd-btn ppd-btn-danger",
     type: "button",
     textContent: "Move to Trash",
     disabled: true,
-    onClick: () => onRequestTrash(),
+    onClick: () =>
+      onRequestTrash({ trashEmptyFolders: Boolean(trashEmptyFoldersCheckbox.checked) }),
   });
 
   const cancelActionBtn = createEl(doc, "button", {
@@ -1599,6 +1629,7 @@ export function createShadowUI({
   // Confirmation Modal inside Shadow DOM
   const confirmTitle = createEl(doc, "h3", { className: "ppd-confirm-title", textContent: "" });
   const confirmSummary = createEl(doc, "div", { className: "ppd-confirm-summary", textContent: "" });
+  const confirmNote = createEl(doc, "div", { className: "ppd-confirm-note", textContent: "" });
   const confirmLockAlert = createEl(doc, "div", { className: "ppd-lock-alert", textContent: "" });
   let confirmCallback = null;
 
@@ -1624,6 +1655,7 @@ export function createShadowUI({
     createEl(doc, "div", { className: "ppd-confirm-dialog" }, [
       confirmTitle,
       confirmSummary,
+      confirmNote,
       confirmLockAlert,
       createEl(doc, "div", { className: "ppd-row" }, [confirmCancelBtn, confirmProceedBtn]),
     ]),
@@ -1632,6 +1664,7 @@ export function createShadowUI({
   function openConfirmModal({
     title,
     summary,
+    extraNote = "",
     proceedLabel = "Confirm",
     proceedClass = "ppd-btn ppd-btn-danger",
     lockBlocked = false,
@@ -1640,6 +1673,8 @@ export function createShadowUI({
   }) {
     confirmTitle.textContent = title;
     confirmSummary.textContent = summary;
+    confirmNote.textContent = extraNote || "";
+    confirmNote.classList.toggle("visible", Boolean(extraNote));
     confirmProceedBtn.textContent = proceedLabel;
     confirmProceedBtn.className = proceedClass;
     confirmProceedBtn.disabled = Boolean(lockBlocked);
@@ -1908,6 +1943,7 @@ export function createShadowUI({
         createEl(doc, "div", { className: "ppd-row" }, [
           quarantineBtn,
           trashBtn,
+          trashEmptyFoldersToggle,
           undoMoveBtn,
           downloadReceiptBtn,
           cancelActionBtn,

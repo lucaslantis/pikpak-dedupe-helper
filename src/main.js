@@ -6,6 +6,7 @@ import {
   findOrCreateQuarantineFolder,
   batchMoveFiles,
   batchTrashFiles,
+  findEmptyFolderIds,
   undoMoveReceipt,
   fetchFileDetail,
   DEFAULT_QUARANTINE_FOLDER_NAME,
@@ -21,6 +22,7 @@ import { createThumbnailHasher, groupVisualDuplicates } from "./dedupe-dhash.js"
 import {
   normalizeProtectedFolderPrefix,
   normalizeProtectedFolders,
+  extractItemFolderPath,
   isPathProtected,
 } from "./dedupe-folders.js";
 import {
@@ -50,6 +52,163 @@ function triggerJsonDownload(filename, dataObj) {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Collects unique candidate parent folders from trashed items, excluding root (""),
+ * quarantine folder (by ID or path), and any protected folder path.
+ */
+export function collectEmptyFolderCandidates(
+  trashedItems,
+  {
+    quarantineFolderId = "",
+    quarantineFolderName = DEFAULT_QUARANTINE_FOLDER_NAME,
+    protectedFolders = [],
+  } = {}
+) {
+  const cleanQuarantineId = typeof quarantineFolderId === "string" ? quarantineFolderId.trim() : "";
+  const quarantinePrefix = normalizeProtectedFolderPrefix(quarantineFolderName);
+  const quarantinePrefixes = quarantinePrefix ? [quarantinePrefix] : [];
+  const byParentId = new Map();
+  const excludedParentIds = new Set();
+
+  for (const item of Array.isArray(trashedItems) ? trashedItems : []) {
+    if (!item || typeof item !== "object") continue;
+    const parentId = typeof item.parent_id === "string" ? item.parent_id.trim() : "";
+    if (!parentId) continue;
+    if (cleanQuarantineId && parentId === cleanQuarantineId) {
+      excludedParentIds.add(parentId);
+      continue;
+    }
+
+    const folderPath = extractItemFolderPath(item);
+    if (quarantinePrefixes.length > 0 && folderPath && isPathProtected(folderPath, quarantinePrefixes)) {
+      excludedParentIds.add(parentId);
+      continue;
+    }
+    if (folderPath && isPathProtected(folderPath, protectedFolders)) {
+      excludedParentIds.add(parentId);
+      continue;
+    }
+
+    if (!byParentId.has(parentId)) {
+      byParentId.set(parentId, { parentId, folderPath });
+    }
+  }
+
+  const candidates = [];
+  for (const [parentId, entry] of byParentId.entries()) {
+    if (!excludedParentIds.has(parentId)) {
+      candidates.push(entry);
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Live-verifies candidate parent folders via PikPak API and trashes only those
+ * confirmed to have 0 remaining files/subfolders.
+ */
+export async function trashVerifiedEmptyFolders({
+  apiBase,
+  trashedItems = [],
+  quarantineFolderId = "",
+  quarantineFolderName = DEFAULT_QUARANTINE_FOLDER_NAME,
+  protectedFolders = [],
+  controller = null,
+  fetchFn,
+  getLocalStorage,
+  getSessionStorage,
+  maxRetries,
+  baseBackoffMs,
+  maxBackoffMs,
+  sleepFn,
+  onStatus = null,
+  onRetry = null,
+  onAuthPause = null,
+} = {}) {
+  const candidates = collectEmptyFolderCandidates(trashedItems, {
+    quarantineFolderId,
+    quarantineFolderName,
+    protectedFolders,
+  });
+
+  if (candidates.length === 0) {
+    return {
+      candidateCount: 0,
+      trashedFolderIds: [],
+      keptNonEmptyCount: 0,
+      cancelled: false,
+    };
+  }
+
+  if (typeof onStatus === "function") {
+    onStatus(`Checking ${candidates.length} folder(s) for emptiness...`);
+  }
+
+  const checkRes = await findEmptyFolderIds({
+    apiBase,
+    folderIds: candidates.map((c) => c.parentId),
+    controller,
+    fetchFn,
+    getLocalStorage,
+    getSessionStorage,
+    maxRetries,
+    baseBackoffMs,
+    maxBackoffMs,
+    sleepFn,
+    onRetry,
+    onAuthPause,
+    onProgress({ checked, total }) {
+      if (typeof onStatus === "function") {
+        onStatus(`Checking ${total} folder(s) for emptiness (${checked}/${total})...`);
+      }
+    },
+  });
+
+  if (checkRes.cancelled) {
+    return {
+      candidateCount: candidates.length,
+      trashedFolderIds: [],
+      keptNonEmptyCount: checkRes.nonEmptyIds.length,
+      cancelled: true,
+    };
+  }
+
+  if (checkRes.emptyIds.length === 0) {
+    return {
+      candidateCount: candidates.length,
+      trashedFolderIds: [],
+      keptNonEmptyCount: checkRes.nonEmptyIds.length,
+      cancelled: false,
+    };
+  }
+
+  if (typeof onStatus === "function") {
+    onStatus(`Trashing ${checkRes.emptyIds.length} verified empty folder(s)...`);
+  }
+
+  const trashRes = await batchTrashFiles({
+    apiBase,
+    ids: checkRes.emptyIds,
+    controller,
+    fetchFn,
+    getLocalStorage,
+    getSessionStorage,
+    maxRetries,
+    baseBackoffMs,
+    maxBackoffMs,
+    sleepFn,
+    onRetry,
+    onAuthPause,
+  });
+
+  return {
+    candidateCount: candidates.length,
+    trashedFolderIds: trashRes.trashedIds,
+    keptNonEmptyCount: checkRes.nonEmptyIds.length,
+    cancelled: Boolean(trashRes.cancelled),
+  };
 }
 
 export function initApp() {
@@ -425,11 +584,21 @@ export function initApp() {
     }
   }
 
-  async function executeBatchTrash(ui, selectedItems) {
+  async function executeBatchTrash(ui, selectedItems, { trashEmptyFolders = false } = {}) {
     activeActionController = createActionController();
     ui.setActionRunning(true);
     ui.hideAuthPause();
     ui.setStatus(`Moving ${selectedItems.length} files to PikPak Trash...`);
+
+    const onRetry = ({ attempt, maxRetries, delayMs, status }) => {
+      ui.setStatus(
+        `Batch trash rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+      );
+    };
+    const onAuthPause = ({ message }) => {
+      ui.showAuthPause(message);
+      ui.setStatus("Batch trash paused: waiting for refreshed PikPak session/captcha.");
+    };
 
     let trashedIds = [];
     let finalStatus = "";
@@ -438,15 +607,8 @@ export function initApp() {
         apiBase,
         ids: selectedItems.map((i) => i.id),
         controller: activeActionController,
-        onRetry({ attempt, maxRetries, delayMs, status }) {
-          ui.setStatus(
-            `Batch trash rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
-          );
-        },
-        onAuthPause({ message }) {
-          ui.showAuthPause(message);
-          ui.setStatus("Batch trash paused: waiting for refreshed PikPak session/captcha.");
-        },
+        onRetry,
+        onAuthPause,
         onProgress({ processed, total, chunkIndex, chunkCount }) {
           ui.setStatus(
             `Moving to Trash: ${processed}/${total} files (chunk ${chunkIndex}/${chunkCount})...`
@@ -460,9 +622,44 @@ export function initApp() {
         for (const id of trashedIds) selection.setSelected(id, false);
       }
       ui.hideAuthPause();
-      finalStatus = res.cancelled
-        ? `Move to Trash cancelled after ${trashedIds.length}/${selectedItems.length} files.`
-        : `Moved ${trashedIds.length} files to PikPak Trash.`;
+
+      if (res.cancelled) {
+        finalStatus = `Move to Trash cancelled after ${trashedIds.length}/${selectedItems.length} files.`;
+      } else if (trashEmptyFolders && trashedIds.length > 0) {
+        const trashedSet = new Set(trashedIds);
+        const trashedItems = selectedItems.filter((item) => trashedSet.has(item.id));
+        try {
+          const folderRes = await trashVerifiedEmptyFolders({
+            apiBase,
+            trashedItems,
+            quarantineFolderId,
+            quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+            protectedFolders,
+            controller: activeActionController,
+            onStatus: (msg) => ui.setStatus(msg),
+            onRetry,
+            onAuthPause,
+          });
+          ui.hideAuthPause();
+          const trashedCount = folderRes.trashedFolderIds.length;
+          const keptCount = folderRes.keptNonEmptyCount;
+          if (folderRes.cancelled) {
+            finalStatus = `Moved ${trashedIds.length} files to Trash; empty-folder cleanup cancelled after trashing ${trashedCount} folder(s).`;
+          } else if (trashedCount > 0 && keptCount > 0) {
+            finalStatus = `Moved ${trashedIds.length} files to Trash and trashed ${trashedCount} empty folder(s) (${keptCount} non-empty folder(s) kept).`;
+          } else if (trashedCount > 0) {
+            finalStatus = `Moved ${trashedIds.length} files to Trash and trashed ${trashedCount} empty folder(s).`;
+          } else if (keptCount > 0) {
+            finalStatus = `Moved ${trashedIds.length} files to Trash (${keptCount} non-empty folder(s) kept).`;
+          } else {
+            finalStatus = `Moved ${trashedIds.length} files to PikPak Trash (0 eligible empty folders to trash).`;
+          }
+        } catch (folderErr) {
+          finalStatus = `Moved ${trashedIds.length} files to Trash; empty-folder cleanup failed: ${folderErr && folderErr.message ? folderErr.message : String(folderErr)}`;
+        }
+      } else {
+        finalStatus = `Moved ${trashedIds.length} files to PikPak Trash.`;
+      }
       ui.setStatus(finalStatus);
     } catch (err) {
       trashedIds = Array.isArray(err.trashedIds) ? err.trashedIds : trashedIds;
@@ -972,7 +1169,7 @@ export function initApp() {
         onConfirm: () => executeQuarantineMove(ui, lock.selectedItems),
       });
     },
-    onRequestTrash() {
+    onRequestTrash({ trashEmptyFolders = false } = {}) {
       const lock = selection.checkLock(detectionResult.groups);
       renderReviewState(ui);
       if (lock.selectedCount === 0 && lock.unknownSelectedIds.length === 0) return;
@@ -989,14 +1186,22 @@ export function initApp() {
         );
       }
 
+      const emptyFoldersNote = trashEmptyFolders
+        ? "Empty-folder cleanup enabled: after trashing files, affected parent folders will be verified live via PikPak API and trashed only if 0 remaining files/subfolders exist (root, quarantine, and protected folders are skipped)."
+        : "";
+
       ui.openConfirmModal({
         title: "Confirm Move to Trash",
         summary: `Move ${lock.selectedCount} file(s) totaling ${formatByteSize(lock.totalBytes)} to PikPak Trash (recoverable from Trash). Permanent deletion is disabled.`,
+        extraNote: emptyFoldersNote,
         proceedLabel: `Move ${lock.selectedCount} File(s) to Trash`,
         proceedClass: "ppd-btn ppd-btn-danger",
         lockBlocked: !lock.ok,
         lockMessage: lockReasons.join(" "),
-        onConfirm: () => executeBatchTrash(ui, lock.selectedItems),
+        onConfirm: () =>
+          executeBatchTrash(ui, lock.selectedItems, {
+            trashEmptyFolders: Boolean(trashEmptyFolders),
+          }),
       });
     },
     onUndoMove() {
