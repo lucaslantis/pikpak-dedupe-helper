@@ -471,6 +471,82 @@ export function sliceGroupWindow(groups, { page = 1, pageSize = DEFAULT_GROUP_PA
   };
 }
 
+export function computeGroupDismissKey(group) {
+  if (!group || typeof group !== "object") return "";
+  const tier = typeof group.tier === "string" ? group.tier.trim().toLowerCase() : "";
+
+  if (tier === "folders" || (group.folderA && group.folderB)) {
+    const keyA =
+      group.folderA && typeof group.folderA.key === "string" ? group.folderA.key.trim() : "";
+    const keyB =
+      group.folderB && typeof group.folderB.key === "string" ? group.folderB.key.trim() : "";
+    const pair = [keyA, keyB].filter(Boolean).sort();
+    return pair.length === 2 ? `folders::${pair[0]}::${pair[1]}` : "";
+  }
+
+  if (!tier || !Array.isArray(group.items) || group.items.length === 0) return "";
+  const ids = Array.from(
+    new Set(
+      group.items
+        .map((item) => (item && typeof item.id === "string" ? item.id.trim() : ""))
+        .filter(Boolean)
+    )
+  ).sort();
+  return ids.length > 0 ? `${tier}::${ids.join(",")}` : "";
+}
+
+export function getGroupMemberIds(group) {
+  if (!group || typeof group !== "object") return [];
+  const seen = new Set();
+  const out = [];
+  const collect = (list) => {
+    for (const item of Array.isArray(list) ? list : []) {
+      const id = item && typeof item.id === "string" ? item.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  };
+  if (group.tier === "folders" || (group.folderA && group.folderB)) {
+    collect(group.sharedFilesA);
+    collect(group.sharedFilesB);
+  } else {
+    collect(group.items);
+  }
+  return out;
+}
+
+export function toDismissedKeySet(dismissedGroups) {
+  const keySet = new Set();
+  if (!dismissedGroups) return keySet;
+  const iter =
+    dismissedGroups instanceof Set
+      ? dismissedGroups
+      : Array.isArray(dismissedGroups)
+      ? dismissedGroups
+      : [];
+  for (const entry of iter) {
+    if (typeof entry === "string") {
+      const clean = entry.trim();
+      if (clean) keySet.add(clean);
+    } else if (entry && typeof entry === "object" && typeof entry.key === "string") {
+      const clean = entry.key.trim();
+      if (clean) keySet.add(clean);
+    }
+  }
+  return keySet;
+}
+
+export function filterDismissedGroups(groups, dismissedGroups) {
+  const list = Array.isArray(groups) ? groups : [];
+  const keySet = toDismissedKeySet(dismissedGroups);
+  if (keySet.size === 0) return list;
+  return list.filter((group) => {
+    const dismissKey = computeGroupDismissKey(group);
+    return !dismissKey || !keySet.has(dismissKey);
+  });
+}
+
 export function detectDuplicateGroups(
   files,
   {
@@ -481,6 +557,7 @@ export function detectDuplicateGroups(
     visualDurationGuard = true,
     folderOverlapThreshold = null,
     protectedFolders = [],
+    dismissedGroups = [],
   } = {}
 ) {
   const activePreset = DEDUPE_PRESETS[preset] || DEDUPE_PRESETS.balanced;
@@ -737,37 +814,46 @@ export function detectDuplicateGroups(
   const sortGroupsDesc = (a, b) =>
     b.recoverableBytes - a.recoverableBytes || b.count - a.count || a.key.localeCompare(b.key);
 
-  exactGroups.sort(sortGroupsDesc);
-  visualGroups.sort(sortGroupsDesc);
-  durationGroups.sort(sortGroupsDesc);
-  nameGroups.sort(sortGroupsDesc);
+  const dismissedKeySet = toDismissedKeySet(dismissedGroups);
+  const activeExactGroups = filterDismissedGroups(exactGroups, dismissedKeySet).sort(sortGroupsDesc);
+  const activeVisualGroups = filterDismissedGroups(visualGroups, dismissedKeySet).sort(sortGroupsDesc);
+  const activeDurationGroups = filterDismissedGroups(durationGroups, dismissedKeySet).sort(
+    sortGroupsDesc
+  );
+  const activeNameGroups = filterDismissedGroups(nameGroups, dismissedKeySet).sort(sortGroupsDesc);
 
-  const groups = [...exactGroups, ...visualGroups, ...durationGroups, ...nameGroups];
-  const folderGroups = detectFolderDuplicates(validFiles, {
+  const groups = [
+    ...activeExactGroups,
+    ...activeVisualGroups,
+    ...activeDurationGroups,
+    ...activeNameGroups,
+  ];
+  const rawFolderGroups = detectFolderDuplicates(validFiles, {
     preset: activePreset.id,
     threshold: folderOverlapThreshold,
     quarantineFolderName,
     excludeParentIds,
   });
+  const folderGroups = filterDismissedGroups(rawFolderGroups, dismissedKeySet);
 
   return {
     preset: activePreset.id,
     groups,
     folderGroups,
     byTier: {
-      exact: exactGroups,
-      visual: visualGroups,
-      duration: durationGroups,
-      name: nameGroups,
+      exact: activeExactGroups,
+      visual: activeVisualGroups,
+      duration: activeDurationGroups,
+      name: activeNameGroups,
       folders: folderGroups,
     },
     stats: {
       totalFiles: validFiles.length,
       totalGroups: groups.length,
-      exactGroups: exactGroups.length,
-      visualGroups: visualGroups.length,
-      durationGroups: durationGroups.length,
-      nameGroups: nameGroups.length,
+      exactGroups: activeExactGroups.length,
+      visualGroups: activeVisualGroups.length,
+      durationGroups: activeDurationGroups.length,
+      nameGroups: activeNameGroups.length,
       folderGroups: folderGroups.length,
       recoverableBytes: computeDeduplicatedRecoverableBytes(groups, { protectedFolders }),
     },

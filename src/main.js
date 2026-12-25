@@ -25,6 +25,8 @@ import {
 } from "./dedupe-folders.js";
 import {
   detectDuplicateGroups,
+  computeGroupDismissKey,
+  getGroupMemberIds,
   sortDuplicateItems,
   filterDuplicateGroups,
   filterFolderGroups,
@@ -65,6 +67,7 @@ export function initApp() {
   let cachedFiles = [];
   let quarantineFolderId = "";
   let protectedFolders = [];
+  let dismissedGroups = [];
   let currentPage = 1;
   let detectionResult = detectDuplicateGroups([], { preset: "balanced" });
   let latestReceipt = null;
@@ -89,6 +92,7 @@ export function initApp() {
       quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
       excludeParentIds: quarantineFolderId ? [quarantineFolderId] : [],
       protectedFolders,
+      dismissedGroups,
     });
     const groupIdSet = new Set();
     for (const group of detectionResult.groups) {
@@ -140,6 +144,7 @@ export function initApp() {
     });
     ui.setRecoverableSummary(detectionResult.stats.recoverableBytes || 0);
     ui.setProtectedFolders(protectedFolders);
+    ui.setDismissedGroups(dismissedGroups);
     ui.setSelectionSummary({
       selectedCount: lockCheck.selectedCount,
       totalBytes: lockCheck.totalBytes,
@@ -163,17 +168,20 @@ export function initApp() {
 
   async function recomputeFromCache(ui) {
     try {
-      const [files, lastScan, receipt, storedQuarantineId, storedProtected] = await Promise.all([
-        cacheDb.getAllFiles(),
-        cacheDb.getMeta("lastScan"),
-        cacheDb.getLatestReceipt(),
-        cacheDb.getMeta("quarantineFolderId"),
-        cacheDb.getProtectedFolders(),
-      ]);
+      const [files, lastScan, receipt, storedQuarantineId, storedProtected, storedDismissed] =
+        await Promise.all([
+          cacheDb.getAllFiles(),
+          cacheDb.getMeta("lastScan"),
+          cacheDb.getLatestReceipt(),
+          cacheDb.getMeta("quarantineFolderId"),
+          cacheDb.getProtectedFolders(),
+          cacheDb.getDismissedGroups(),
+        ]);
       cachedFiles = files;
       latestReceipt = receipt;
       quarantineFolderId = typeof storedQuarantineId === "string" ? storedQuarantineId : "";
       protectedFolders = normalizeProtectedFolders(storedProtected);
+      dismissedGroups = Array.isArray(storedDismissed) ? storedDismissed : [];
       ui.setCacheCount(files.length, lastScan);
 
       runDetectionAndPruneSelection();
@@ -621,6 +629,9 @@ export function initApp() {
         if (parsed.data.meta && Array.isArray(parsed.data.meta.protectedFolders)) {
           await cacheDb.setProtectedFolders(parsed.data.meta.protectedFolders);
         }
+        if (parsed.data.meta && Array.isArray(parsed.data.meta.dismissedGroups)) {
+          await cacheDb.setDismissedGroups(parsed.data.meta.dismissedGroups);
+        }
         await recomputeFromCache(ui);
         ui.setStatus(`Imported ${importedCount} files into IndexedDB cache.`);
       } catch (err) {
@@ -746,6 +757,54 @@ export function initApp() {
         ui.setStatus(`Removed protected folder: ${folderPath}`);
       } catch (err) {
         ui.setStatus(`Failed to update protected folders: ${err.message}`);
+      }
+    },
+    async onDismissGroup(group) {
+      const key = computeGroupDismissKey(group);
+      if (!key) return;
+
+      for (const id of getGroupMemberIds(group)) {
+        selection.setSelected(id, false);
+      }
+
+      const entry = {
+        key,
+        tier: typeof group.tier === "string" && group.tier ? group.tier : "unknown",
+        label: typeof group.label === "string" && group.label ? group.label : key,
+        dismissedAt: new Date().toISOString(),
+      };
+      const next = [...dismissedGroups.filter((d) => d.key !== key), entry];
+      try {
+        dismissedGroups = await cacheDb.setDismissedGroups(next);
+        runDetectionAndPruneSelection();
+        renderReviewState(ui);
+        ui.setStatus(`Marked as Not a Duplicate: ${entry.label}`);
+      } catch (err) {
+        ui.setStatus(`Failed to save dismissed group: ${err.message}`);
+      }
+    },
+    async onRestoreDismissedGroup(key) {
+      const targetKey = typeof key === "string" ? key.trim() : "";
+      if (!targetKey) return;
+      const next = dismissedGroups.filter((d) => d.key !== targetKey);
+      try {
+        dismissedGroups = await cacheDb.setDismissedGroups(next);
+        runDetectionAndPruneSelection();
+        renderReviewState(ui);
+        ui.setStatus("Restored dismissed group back into duplicate review.");
+      } catch (err) {
+        ui.setStatus(`Failed to restore dismissed group: ${err.message}`);
+      }
+    },
+    async onRestoreAllDismissed() {
+      if (dismissedGroups.length === 0) return;
+      try {
+        dismissedGroups = await cacheDb.setDismissedGroups([]);
+        runDetectionAndPruneSelection();
+        renderReviewState(ui);
+        ui.setStatus("Restored all dismissed groups.");
+      } catch (err) {
+        ui.setStatus(`Failed to restore dismissed groups: ${err.message}`);
       }
     },
     onClearSelection() {

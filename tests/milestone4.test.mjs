@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -15,6 +16,8 @@ import {
 } from "../src/dedupe-folders.js";
 import {
   detectDuplicateGroups,
+  computeGroupDismissKey,
+  getGroupMemberIds,
   computeDeduplicatedRecoverableBytes,
   sliceGroupWindow,
   DEFAULT_GROUP_PAGE_SIZE,
@@ -28,7 +31,11 @@ import {
   invertGroupSelection,
   selectFolderOverlapCopies,
 } from "../src/selection.js";
-import { createMemoryCacheDb } from "../src/cache-db.js";
+import {
+  createMemoryCacheDb,
+  buildCacheExport,
+  validateAndParseCacheImport,
+} from "../src/cache-db.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -331,12 +338,12 @@ test("sliceGroupWindow paginates 10,000+ groups cleanly with default pageSize 40
   assert.equal(emptyWin.hasNext, false);
 });
 
-test("final v2.0.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
+test("final v2.1.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
   const distPath = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
   assert.ok(fs.existsSync(distPath), "dist/pikpak-dedupe-helper.user.js must exist");
   const distSrc = fs.readFileSync(distPath, "utf8");
 
-  assert.match(distSrc, /^\/\/ @version\s+2\.0\.0$/m);
+  assert.match(distSrc, /^\/\/ @version\s+2\.1\.0$/m);
   assert.match(distSrc, /^\/\/ @grant\s+GM_xmlhttpRequest$/m);
   assert.match(distSrc, /^\/\/ @connect\s+\*$/m);
   assert.doesNotMatch(distSrc, /innerHTML/);
@@ -367,4 +374,510 @@ test("final v2.0.0 bundle passes static security audit (version, GET-only anonym
       `Unexpected external URL in bundle: ${u}`
     );
   }
+});
+
+test("Not a Duplicate: computeGroupDismissKey is deterministic, filters file & folder groups from detection/stats, persists in cache + JSON export/import, and cleans selection", async () => {
+  const files = [
+    { id: "a1", parent_id: "pa", path: "/FolderA/alpha_sunrise.mp4", name: "alpha_sunrise.mp4", size: 2000, hash: "h1", duration: 120 },
+    { id: "a2", parent_id: "pa", path: "/FolderA/beta_ocean.mp4", name: "beta_ocean.mp4", size: 3000, hash: "h2", duration: 240 },
+    { id: "b1", parent_id: "pb", path: "/FolderB/alpha_sunrise.mp4", name: "alpha_sunrise.mp4", size: 2000, hash: "h1", duration: 120 },
+    { id: "b2", parent_id: "pb", path: "/FolderB/beta_ocean.mp4", name: "beta_ocean.mp4", size: 3000, hash: "h2", duration: 240 },
+  ];
+
+  // Determinism independent of item/folder ordering
+  const kFile1 = computeGroupDismissKey({ tier: "exact", items: [{ id: "b1" }, { id: "a1" }] });
+  const kFile2 = computeGroupDismissKey({ tier: "exact", items: [{ id: "a1" }, { id: "b1" }] });
+  assert.equal(kFile1, "exact::a1,b1");
+  assert.equal(kFile1, kFile2);
+
+  const kFolder1 = computeGroupDismissKey({
+    tier: "folders",
+    folderA: { key: "pb::/FolderB" },
+    folderB: { key: "pa::/FolderA" },
+  });
+  const kFolder2 = computeGroupDismissKey({
+    tier: "folders",
+    folderA: { key: "pa::/FolderA" },
+    folderB: { key: "pb::/FolderB" },
+  });
+  assert.equal(kFolder1, "folders::pa::/FolderA::pb::/FolderB");
+  assert.equal(kFolder1, kFolder2);
+
+  // Baseline detection: 2 exact groups (5000 recoverable) + 1 folder group
+  const base = detectDuplicateGroups(files, { preset: "balanced" });
+  assert.equal(base.stats.exactGroups, 2);
+  assert.equal(base.stats.totalGroups, 2);
+  assert.equal(base.stats.folderGroups, 1);
+  assert.equal(base.stats.recoverableBytes, 5000);
+
+  const exactGroup1 = base.byTier.exact.find((g) => g.items.some((i) => i.id === "a1"));
+  const folderGroup1 = base.folderGroups[0];
+  assert.ok(exactGroup1 && folderGroup1);
+
+  // Selection cleanup when dismissing a selected file group
+  const mgr = createSelectionManager();
+  mgr.setSelected("b1", true);
+  mgr.setSelected("b2", true);
+  for (const id of getGroupMemberIds(exactGroup1)) {
+    mgr.setSelected(id, false);
+  }
+  assert.equal(mgr.isSelected("b1"), false);
+  assert.equal(mgr.isSelected("b2"), true);
+
+  // Persist dismissed entries in cache DB (with dedupe & sanitization)
+  const db = createMemoryCacheDb();
+  await db.upsertFiles(files);
+  const dismissedSaved = await db.setDismissedGroups([
+    {
+      key: computeGroupDismissKey(exactGroup1),
+      tier: exactGroup1.tier,
+      label: exactGroup1.label,
+      dismissedAt: "2026-12-26T00:00:00Z",
+    },
+    {
+      key: computeGroupDismissKey(exactGroup1),
+      tier: exactGroup1.tier,
+      label: "duplicate entry ignored",
+      dismissedAt: "2026-12-26T00:01:00Z",
+    },
+    {
+      key: computeGroupDismissKey(folderGroup1),
+      tier: folderGroup1.tier,
+      label: folderGroup1.label,
+      dismissedAt: "2026-12-26T00:02:00Z",
+    },
+    { key: "   ", tier: "exact", label: "invalid empty key" },
+  ]);
+  assert.equal(dismissedSaved.length, 2);
+  assert.deepEqual(await db.getDismissedGroups(), dismissedSaved);
+
+  // Detection with dismissedGroups filters both file & folder groups + updates recoverableBytes & tier counts
+  const filtered = detectDuplicateGroups(files, {
+    preset: "loose",
+    dismissedGroups: dismissedSaved,
+  });
+  assert.equal(filtered.stats.exactGroups, 1);
+  assert.equal(filtered.stats.totalGroups, 1);
+  assert.equal(filtered.stats.folderGroups, 0);
+  assert.equal(filtered.folderGroups.length, 0);
+  assert.equal(filtered.stats.recoverableBytes, 3000);
+
+  // JSON export/import round-trip preserves dismissedGroups in meta
+  const exported = buildCacheExport({
+    files: await db.getAllFiles(),
+    meta: await db.getAllMeta(),
+  });
+  const imported = validateAndParseCacheImport(JSON.stringify(exported));
+  assert.equal(imported.ok, true);
+  assert.deepEqual(imported.data.meta.dismissedGroups, dismissedSaved);
+
+  // Restoring removes dismissal and brings groups + recoverableBytes back
+  await db.setDismissedGroups([]);
+  const restored = detectDuplicateGroups(files, {
+    preset: "balanced",
+    dismissedGroups: await db.getDismissedGroups(),
+  });
+  assert.equal(restored.stats.exactGroups, 2);
+  assert.equal(restored.stats.folderGroups, 1);
+  assert.equal(restored.stats.recoverableBytes, 5000);
+});
+
+test("headless mock-DOM boot test mounts dist/pikpak-dedupe-helper.user.js cleanly with zero ReferenceErrors and supports Not a Duplicate + Restore", async () => {
+  const distPath = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
+  const distSrc = fs.readFileSync(distPath, "utf8");
+
+  class MockClassList {
+    constructor(el) {
+      this._el = el;
+      this._set = new Set();
+    }
+    syncFromString(str) {
+      this._set = new Set(String(str || "").split(/\s+/).filter(Boolean));
+    }
+    add(...names) {
+      for (const n of names) if (n) this._set.add(n);
+    }
+    remove(...names) {
+      for (const n of names) this._set.delete(n);
+    }
+    toggle(name, force) {
+      if (force === true) {
+        this._set.add(name);
+        return true;
+      }
+      if (force === false) {
+        this._set.delete(name);
+        return false;
+      }
+      if (this._set.has(name)) {
+        this._set.delete(name);
+        return false;
+      }
+      this._set.add(name);
+      return true;
+    }
+    contains(name) {
+      return this._set.has(name);
+    }
+  }
+
+  class MockNode {
+    constructor(nodeType, tagName = "") {
+      this.nodeType = nodeType;
+      this.tagName = tagName;
+      this.parentNode = null;
+      this.children = [];
+      this.isConnected = false;
+      this.textContent = "";
+    }
+    get firstChild() {
+      return this.children.length > 0 ? this.children[0] : null;
+    }
+    _setConnected(val) {
+      this.isConnected = val;
+      for (const child of this.children) {
+        child._setConnected(val);
+      }
+      if (this.shadowRoot) {
+        this.shadowRoot._setConnected(val);
+      }
+    }
+    appendChild(child) {
+      if (!child) return child;
+      if (child.nodeType === 11) {
+        const moved = child.children.slice();
+        child.children.length = 0;
+        for (const c of moved) {
+          this.appendChild(c);
+        }
+        return child;
+      }
+      if (child.parentNode) {
+        child.parentNode.removeChild(child);
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      if (this.isConnected) {
+        child._setConnected(true);
+      }
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+        child._setConnected(false);
+      }
+      return child;
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
+  }
+
+  class MockElement extends MockNode {
+    constructor(tagName) {
+      super(1, String(tagName || "").toUpperCase());
+      this.id = "";
+      this._className = "";
+      this.classList = new MockClassList(this);
+      this.style = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.disabled = false;
+      this.checked = false;
+      this.value = "";
+      this.files = [];
+      this.shadowRoot = null;
+    }
+    get className() {
+      return this._className;
+    }
+    set className(val) {
+      this._className = String(val || "");
+      this.classList.syncFromString(this._className);
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "id") this.id = String(v);
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    }
+    addEventListener(type, fn) {
+      const key = String(type).toLowerCase();
+      if (!this.listeners.has(key)) this.listeners.set(key, []);
+      this.listeners.get(key).push(fn);
+    }
+    click() {
+      for (const fn of this.listeners.get("click") || []) {
+        fn({ target: this, currentTarget: this });
+      }
+    }
+    pause() {}
+    load() {}
+    attachShadow() {
+      const sr = new MockNode(11, "#shadow-root");
+      sr.nodeType = 1;
+      sr.host = this;
+      sr.isConnected = this.isConnected;
+      this.shadowRoot = sr;
+      return sr;
+    }
+  }
+
+  function findAll(root, predicate, out = []) {
+    if (!root) return out;
+    if (predicate(root)) out.push(root);
+    for (const child of root.children || []) {
+      findAll(child, predicate, out);
+    }
+    if (root.shadowRoot) {
+      findAll(root.shadowRoot, predicate, out);
+    }
+    return out;
+  }
+
+  // Minimal working async IndexedDB stub seeded with 2 exact duplicate files
+  const idbStores = {
+    files: new Map([
+      [
+        "boot1",
+        {
+          id: "boot1",
+          parent_id: "p1",
+          path: "/BootA/movie.mp4",
+          name: "movie.mp4",
+          size: 4096,
+          hash: "boot_hash_1",
+          mime_type: "video/mp4",
+          file_extension: "mp4",
+          created_time: "2026-01-01T00:00:00Z",
+          modified_time: "2026-01-01T00:00:00Z",
+          duration: 120,
+          width: 1920,
+          height: 1080,
+          thumbnail_link: "",
+          dhash: null,
+        },
+      ],
+      [
+        "boot2",
+        {
+          id: "boot2",
+          parent_id: "p2",
+          path: "/BootB/movie.mp4",
+          name: "movie.mp4",
+          size: 4096,
+          hash: "boot_hash_1",
+          mime_type: "video/mp4",
+          file_extension: "mp4",
+          created_time: "2026-01-02T00:00:00Z",
+          modified_time: "2026-01-02T00:00:00Z",
+          duration: 120,
+          width: 1920,
+          height: 1080,
+          thumbnail_link: "",
+          dhash: null,
+        },
+      ],
+    ]),
+    meta: new Map(),
+    receipts: new Map(),
+  };
+
+  function makeIdbReq(resultFn) {
+    const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+    queueMicrotask(() => {
+      try {
+        req.result = resultFn();
+        if (typeof req.onsuccess === "function") req.onsuccess();
+      } catch (err) {
+        req.error = err;
+        if (typeof req.onerror === "function") req.onerror();
+      }
+    });
+    return req;
+  }
+
+  const mockIndexedDB = {
+    open() {
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onblocked: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      const db = {
+        objectStoreNames: {
+          contains: (name) => Object.prototype.hasOwnProperty.call(idbStores, name),
+        },
+        createObjectStore(name) {
+          if (!idbStores[name]) idbStores[name] = new Map();
+          return { createIndex() {} };
+        },
+        close() {},
+        transaction(_names) {
+          const tx = {
+            oncomplete: null,
+            onerror: null,
+            onabort: null,
+            objectStore(storeName) {
+              const map = idbStores[storeName] || (idbStores[storeName] = new Map());
+              const keyField =
+                storeName === "meta" ? "key" : storeName === "receipts" ? "receiptId" : "id";
+              return {
+                getAll: () => makeIdbReq(() => Array.from(map.values())),
+                get: (k) => makeIdbReq(() => map.get(k)),
+                count: () => makeIdbReq(() => map.size),
+                put: (val) => makeIdbReq(() => map.set(val[keyField], val)),
+                delete: (k) => makeIdbReq(() => map.delete(k)),
+                clear: () => makeIdbReq(() => map.clear()),
+              };
+            },
+          };
+          setTimeout(() => {
+            if (typeof tx.oncomplete === "function") tx.oncomplete();
+          }, 0);
+          return tx;
+        },
+      };
+      queueMicrotask(() => {
+        req.result = db;
+        if (typeof req.onupgradeneeded === "function") req.onupgradeneeded();
+        if (typeof req.onsuccess === "function") req.onsuccess();
+      });
+      return req;
+    },
+  };
+
+  const mockBody = new MockElement("body");
+  mockBody.isConnected = true;
+
+  const mockDocument = {
+    body: mockBody,
+    createElement: (tag) => new MockElement(tag),
+    createTextNode: (text) => {
+      const n = new MockNode(3, "#text");
+      n.textContent = String(text ?? "");
+      return n;
+    },
+    createDocumentFragment: () => new MockNode(11, "#document-fragment"),
+    getElementById(id) {
+      const matches = findAll(mockBody, (n) => n.id === id);
+      return matches[0] || null;
+    },
+  };
+
+  const mockWindow = {
+    location: {
+      hostname: "mypikpak.com",
+      origin: "https://mypikpak.com",
+      pathname: "/drive/all",
+      href: "https://mypikpak.com/drive/all",
+    },
+    localStorage: { length: 0, key: () => null, getItem: () => null },
+    sessionStorage: { length: 0, key: () => null, getItem: () => null },
+  };
+
+  const sandbox = {
+    window: mockWindow,
+    document: mockDocument,
+    indexedDB: mockIndexedDB,
+    localStorage: mockWindow.localStorage,
+    sessionStorage: mockWindow.sessionStorage,
+    URL,
+    Blob,
+    console,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+    Promise,
+    Set,
+    Map,
+    Uint8Array,
+    Math,
+    Date,
+    Number,
+    String,
+    Array,
+    Object,
+    JSON,
+    Error,
+    RegExp,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+  };
+
+  // Must boot with zero synchronous ReferenceErrors
+  assert.doesNotThrow(() => {
+    vm.runInNewContext(distSrc, sandbox, { filename: "dist/pikpak-dedupe-helper.user.js" });
+  });
+
+  const host = mockDocument.getElementById("ppd-v2-host");
+  assert.ok(host, "Expected #ppd-v2-host to mount into document.body");
+  assert.ok(host.shadowRoot, "Expected #ppd-v2-host to attach a ShadowRoot");
+
+  // Wait for async recomputeFromCache(ui) to settle
+  await new Promise((r) => setTimeout(r, 30));
+
+  const statusNodes = findAll(host.shadowRoot, (n) => n.className === "ppd-status-line");
+  for (const sn of statusNodes) {
+    assert.doesNotMatch(
+      sn.textContent,
+      /Cache read warning|ReferenceError|TypeError/,
+      `Unexpected runtime UI error in status line: ${sn.textContent}`
+    );
+  }
+
+  const launcher = findAll(host.shadowRoot, (n) => n.id === "ppd-v2-launcher")[0];
+  assert.ok(launcher, "Expected floating #ppd-v2-launcher inside ShadowRoot");
+
+  // Verify "Not a Duplicate" button rendered on the exact duplicate group card, and clicking it persists + hides the card
+  const dismissButtons = findAll(
+    host.shadowRoot,
+    (n) => n.tagName === "BUTTON" && n.textContent === "Not a Duplicate"
+  );
+  assert.equal(dismissButtons.length, 1, "Expected 1 'Not a Duplicate' button for the seeded duplicate group");
+
+  dismissButtons[0].click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const dismissedToggle = findAll(
+    host.shadowRoot,
+    (n) => n.tagName === "BUTTON" && n.textContent.startsWith("Dismissed (")
+  )[0];
+  assert.ok(dismissedToggle, "Expected Dismissed (N) toggle button");
+  assert.equal(dismissedToggle.textContent, "Dismissed (1)");
+
+  const remainingDismissButtons = findAll(
+    host.shadowRoot,
+    (n) => n.tagName === "BUTTON" && n.textContent === "Not a Duplicate"
+  );
+  assert.equal(remainingDismissButtons.length, 0, "Dismissed group card should disappear immediately");
+
+  // Click Restore All and confirm group reappears
+  const restoreAllBtn = findAll(
+    host.shadowRoot,
+    (n) => n.tagName === "BUTTON" && n.textContent === "Restore All"
+  )[0];
+  assert.ok(restoreAllBtn, "Expected Restore All button");
+  assert.equal(restoreAllBtn.disabled, false);
+
+  restoreAllBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(dismissedToggle.textContent, "Dismissed (0)");
+  const restoredDismissButtons = findAll(
+    host.shadowRoot,
+    (n) => n.tagName === "BUTTON" && n.textContent === "Not a Duplicate"
+  );
+  assert.equal(restoredDismissButtons.length, 1, "Restored group card should reappear");
 });

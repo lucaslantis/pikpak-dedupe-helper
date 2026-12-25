@@ -52,6 +52,25 @@ function sanitizeProtectedFolderEntries(list) {
   return out;
 }
 
+export function sanitizeDismissedGroupEntries(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of arr) {
+    if (!raw || typeof raw !== "object") continue;
+    const key = typeof raw.key === "string" ? raw.key.trim() : "";
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      tier: typeof raw.tier === "string" && raw.tier.trim() ? raw.tier.trim().toLowerCase() : "unknown",
+      label: typeof raw.label === "string" ? raw.label.trim() : "",
+      dismissedAt: typeof raw.dismissedAt === "string" ? raw.dismissedAt.trim() : "",
+    });
+  }
+  return out;
+}
+
 export function sanitizeFileRecord(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
@@ -155,6 +174,9 @@ export function validateAndParseCacheImport(input) {
     parsed.meta && typeof parsed.meta === "object" && !Array.isArray(parsed.meta)
       ? { ...parsed.meta }
       : {};
+  if (Array.isArray(meta.dismissedGroups)) {
+    meta.dismissedGroups = sanitizeDismissedGroupEntries(meta.dismissedGroups);
+  }
 
   return {
     ok: true,
@@ -498,6 +520,17 @@ export function createCacheDb({
     return clean;
   }
 
+  async function getDismissedGroups() {
+    const raw = await getMeta("dismissedGroups");
+    return sanitizeDismissedGroupEntries(raw);
+  }
+
+  async function setDismissedGroups(entries) {
+    const clean = sanitizeDismissedGroupEntries(entries);
+    await setMeta("dismissedGroups", clean);
+    return clean;
+  }
+
   async function clearAll() {
     const db = await open();
     const tx = db.transaction(["files", "meta"], "readwrite");
@@ -520,6 +553,8 @@ export function createCacheDb({
     getAllMeta,
     getProtectedFolders,
     setProtectedFolders,
+    getDismissedGroups,
+    setDismissedGroups,
     saveReceipt,
     getReceipts,
     getLatestReceipt,
@@ -615,6 +650,14 @@ export function createMemoryCacheDb() {
     async setProtectedFolders(folders) {
       const clean = sanitizeProtectedFolderEntries(folders);
       metaMap.set("protectedFolders", clean);
+      return clean;
+    },
+    async getDismissedGroups() {
+      return sanitizeDismissedGroupEntries(metaMap.get("dismissedGroups"));
+    },
+    async setDismissedGroups(entries) {
+      const clean = sanitizeDismissedGroupEntries(entries);
+      metaMap.set("dismissedGroups", clean);
       return clean;
     },
     async saveReceipt(receipt) {

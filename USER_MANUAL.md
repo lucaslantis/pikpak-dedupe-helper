@@ -1,4 +1,4 @@
-# PikPak Smart Video Deduplicator (`v2.0.0`) — User Manual
+# PikPak Smart Video Deduplicator (`v2.1.0`) — User Manual
 
 A quick, practical guide to installing, scanning, reviewing, and safely cleaning duplicate videos on PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`).
 
@@ -12,7 +12,7 @@ A quick, practical guide to installing, scanning, reviewing, and safely cleaning
    - https://raw.githubusercontent.com/lucaslantis/pikpak-dedupe-helper/main/dist/pikpak-dedupe-helper.user.js
 4. Click **Install** in the Tampermonkey prompt. *(Fallback: open Tampermonkey Dashboard → **Create a new script**, paste `dist/pikpak-dedupe-helper.user.js`, and press `Ctrl+S`.)*
 5. Sign in to `https://mypikpak.com`, `https://mypikpak.net`, or `https://pikpak.me`.
-6. Click the floating **PikPak Dedupe** button in the bottom-right corner to open **PikPak Smart Dedupe v2.0**.
+6. Click the floating **PikPak Dedupe** button in the bottom-right corner to open **PikPak Smart Dedupe v2.1**.
 
 > **Note:** On first visual thumbnail scan, Tampermonkey may ask permission for `@connect *` so the script can read PikPak thumbnail CDN images anonymously (zero auth headers sent).
 
@@ -31,8 +31,8 @@ Follow this order on your first run to keep things fast and reversible:
    - Switch **Scan Scope** to **Full Drive (replaces cache)** and click **Start Scan**.
    - Use **Pause**, **Resume**, or **Cancel** anytime. Click **Hide Scan/Cache** after scanning to give more room to review results.
 3. **Back up and reuse the IndexedDB cache (`PikPakDedupeCacheDB`):**
-   - Your file index, computed thumbnail dHashes, **Protected Folders**, and move receipts are saved locally in your browser's IndexedDB.
-   - Click **Export JSON** after a full scan to save a local backup (preserves `dhash` values and protected folders).
+   - Your file index, computed thumbnail dHashes, **Protected Folders**, **Dismissed** groups, and move receipts are saved locally in your browser's IndexedDB.
+   - Click **Export JSON** after a full scan to save a local backup (preserves `dhash` values, protected folders, and dismissed groups).
    - Click **Import JSON** later to reload a snapshot without re-crawling PikPak.
    - Incremental **Current Folder (upsert)** / **Selected Folder (upsert)** scans preserve cached `dhash` values for unchanged files; **Full Drive (replaces cache)** and **Clear Cache** wipe the cached file index.
 
@@ -88,6 +88,11 @@ Choose a rule from the dropdown before clicking **Auto-Select Exact (T1)** or **
 - Click **Protected Folders (N)** to open the whitelist panel, enter a prefix (e.g. `/Favorites` or `/Archive/Keep`), and click **Add Protected Folder** — or click **Protect Folder** on any file row (**Protect Folder A** / **Protect Folder B** on folder cards).
 - Matching is **segment-safe** (`/Fav` protects `/Fav/a.mp4` and `/Fav/sub/b.mp4`, never `/Favorites/c.mp4`). Bare root `/` is rejected so you cannot lock the entire drive.
 - Protected items show a green **PROTECTED** badge with disabled checkboxes and are **never** selected by Keep-1, **Select by Folder**, **Invert**, or **Folders** overlap selection.
+
+### Not a Duplicate (Dismiss Group)
+
+- Click **Not a Duplicate** in the header of any file-group or folder-overlap card to hide false positives across refreshes, preset changes, and rescans (any selected copies in that group are immediately deselected, and recoverable space/counts update automatically).
+- Click **Dismissed (N)** next to **Protected Folders (N)** to review hidden groups and bring back individual groups via **Restore** or clear all via **Restore All**. Dismissed groups are persisted in IndexedDB and included in JSON cache exports/imports.
 
 ### Hard All-Copies Lock
 

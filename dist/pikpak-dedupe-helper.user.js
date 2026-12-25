@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PikPak Dedupe Helper
 // @namespace    local.pikpak.dedupe.helper
-// @version      2.0.0
-// @description  Smart Video Deduplicator v2.0.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap, Protected Folders Whitelist, Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
+// @version      2.1.0
+// @description  Smart Video Deduplicator v2.1.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap, Protected Folders Whitelist, persistent Not a Duplicate (Dismiss Group), Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
 // @match        https://mypikpak.com/*
 // @match        https://mypikpak.net/*
 // @match        https://pikpak.me/*
@@ -1563,6 +1563,25 @@
     return out;
   }
 
+  function sanitizeDismissedGroupEntries(list) {
+    const arr = Array.isArray(list) ? list : [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of arr) {
+      if (!raw || typeof raw !== "object") continue;
+      const key = typeof raw.key === "string" ? raw.key.trim() : "";
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        key,
+        tier: typeof raw.tier === "string" && raw.tier.trim() ? raw.tier.trim().toLowerCase() : "unknown",
+        label: typeof raw.label === "string" ? raw.label.trim() : "",
+        dismissedAt: typeof raw.dismissedAt === "string" ? raw.dismissedAt.trim() : "",
+      });
+    }
+    return out;
+  }
+
   function sanitizeFileRecord(raw) {
     if (!raw || typeof raw !== "object") return null;
     const id = typeof raw.id === "string" ? raw.id.trim() : "";
@@ -1666,6 +1685,9 @@
       parsed.meta && typeof parsed.meta === "object" && !Array.isArray(parsed.meta)
         ? { ...parsed.meta }
         : {};
+    if (Array.isArray(meta.dismissedGroups)) {
+      meta.dismissedGroups = sanitizeDismissedGroupEntries(meta.dismissedGroups);
+    }
 
     return {
       ok: true,
@@ -2009,6 +2031,17 @@
       return clean;
     }
 
+    async function getDismissedGroups() {
+      const raw = await getMeta("dismissedGroups");
+      return sanitizeDismissedGroupEntries(raw);
+    }
+
+    async function setDismissedGroups(entries) {
+      const clean = sanitizeDismissedGroupEntries(entries);
+      await setMeta("dismissedGroups", clean);
+      return clean;
+    }
+
     async function clearAll() {
       const db = await open();
       const tx = db.transaction(["files", "meta"], "readwrite");
@@ -2031,6 +2064,8 @@
       getAllMeta,
       getProtectedFolders,
       setProtectedFolders,
+      getDismissedGroups,
+      setDismissedGroups,
       saveReceipt,
       getReceipts,
       getLatestReceipt,
@@ -2126,6 +2161,14 @@
       async setProtectedFolders(folders) {
         const clean = sanitizeProtectedFolderEntries(folders);
         metaMap.set("protectedFolders", clean);
+        return clean;
+      },
+      async getDismissedGroups() {
+        return sanitizeDismissedGroupEntries(metaMap.get("dismissedGroups"));
+      },
+      async setDismissedGroups(entries) {
+        const clean = sanitizeDismissedGroupEntries(entries);
+        metaMap.set("dismissedGroups", clean);
         return clean;
       },
       async saveReceipt(receipt) {
@@ -3837,6 +3880,82 @@
     };
   }
 
+  function computeGroupDismissKey(group) {
+    if (!group || typeof group !== "object") return "";
+    const tier = typeof group.tier === "string" ? group.tier.trim().toLowerCase() : "";
+
+    if (tier === "folders" || (group.folderA && group.folderB)) {
+      const keyA =
+        group.folderA && typeof group.folderA.key === "string" ? group.folderA.key.trim() : "";
+      const keyB =
+        group.folderB && typeof group.folderB.key === "string" ? group.folderB.key.trim() : "";
+      const pair = [keyA, keyB].filter(Boolean).sort();
+      return pair.length === 2 ? `folders::${pair[0]}::${pair[1]}` : "";
+    }
+
+    if (!tier || !Array.isArray(group.items) || group.items.length === 0) return "";
+    const ids = Array.from(
+      new Set(
+        group.items
+          .map((item) => (item && typeof item.id === "string" ? item.id.trim() : ""))
+          .filter(Boolean)
+      )
+    ).sort();
+    return ids.length > 0 ? `${tier}::${ids.join(",")}` : "";
+  }
+
+  function getGroupMemberIds(group) {
+    if (!group || typeof group !== "object") return [];
+    const seen = new Set();
+    const out = [];
+    const collect = (list) => {
+      for (const item of Array.isArray(list) ? list : []) {
+        const id = item && typeof item.id === "string" ? item.id.trim() : "";
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+      }
+    };
+    if (group.tier === "folders" || (group.folderA && group.folderB)) {
+      collect(group.sharedFilesA);
+      collect(group.sharedFilesB);
+    } else {
+      collect(group.items);
+    }
+    return out;
+  }
+
+  function toDismissedKeySet(dismissedGroups) {
+    const keySet = new Set();
+    if (!dismissedGroups) return keySet;
+    const iter =
+      dismissedGroups instanceof Set
+        ? dismissedGroups
+        : Array.isArray(dismissedGroups)
+        ? dismissedGroups
+        : [];
+    for (const entry of iter) {
+      if (typeof entry === "string") {
+        const clean = entry.trim();
+        if (clean) keySet.add(clean);
+      } else if (entry && typeof entry === "object" && typeof entry.key === "string") {
+        const clean = entry.key.trim();
+        if (clean) keySet.add(clean);
+      }
+    }
+    return keySet;
+  }
+
+  function filterDismissedGroups(groups, dismissedGroups) {
+    const list = Array.isArray(groups) ? groups : [];
+    const keySet = toDismissedKeySet(dismissedGroups);
+    if (keySet.size === 0) return list;
+    return list.filter((group) => {
+      const dismissKey = computeGroupDismissKey(group);
+      return !dismissKey || !keySet.has(dismissKey);
+    });
+  }
+
   function detectDuplicateGroups(
     files,
     {
@@ -3847,6 +3966,7 @@
       visualDurationGuard = true,
       folderOverlapThreshold = null,
       protectedFolders = [],
+      dismissedGroups = [],
     } = {}
   ) {
     const activePreset = DEDUPE_PRESETS[preset] || DEDUPE_PRESETS.balanced;
@@ -4103,37 +4223,46 @@
     const sortGroupsDesc = (a, b) =>
       b.recoverableBytes - a.recoverableBytes || b.count - a.count || a.key.localeCompare(b.key);
 
-    exactGroups.sort(sortGroupsDesc);
-    visualGroups.sort(sortGroupsDesc);
-    durationGroups.sort(sortGroupsDesc);
-    nameGroups.sort(sortGroupsDesc);
+    const dismissedKeySet = toDismissedKeySet(dismissedGroups);
+    const activeExactGroups = filterDismissedGroups(exactGroups, dismissedKeySet).sort(sortGroupsDesc);
+    const activeVisualGroups = filterDismissedGroups(visualGroups, dismissedKeySet).sort(sortGroupsDesc);
+    const activeDurationGroups = filterDismissedGroups(durationGroups, dismissedKeySet).sort(
+      sortGroupsDesc
+    );
+    const activeNameGroups = filterDismissedGroups(nameGroups, dismissedKeySet).sort(sortGroupsDesc);
 
-    const groups = [...exactGroups, ...visualGroups, ...durationGroups, ...nameGroups];
-    const folderGroups = detectFolderDuplicates(validFiles, {
+    const groups = [
+      ...activeExactGroups,
+      ...activeVisualGroups,
+      ...activeDurationGroups,
+      ...activeNameGroups,
+    ];
+    const rawFolderGroups = detectFolderDuplicates(validFiles, {
       preset: activePreset.id,
       threshold: folderOverlapThreshold,
       quarantineFolderName,
       excludeParentIds,
     });
+    const folderGroups = filterDismissedGroups(rawFolderGroups, dismissedKeySet);
 
     return {
       preset: activePreset.id,
       groups,
       folderGroups,
       byTier: {
-        exact: exactGroups,
-        visual: visualGroups,
-        duration: durationGroups,
-        name: nameGroups,
+        exact: activeExactGroups,
+        visual: activeVisualGroups,
+        duration: activeDurationGroups,
+        name: activeNameGroups,
         folders: folderGroups,
       },
       stats: {
         totalFiles: validFiles.length,
         totalGroups: groups.length,
-        exactGroups: exactGroups.length,
-        visualGroups: visualGroups.length,
-        durationGroups: durationGroups.length,
-        nameGroups: nameGroups.length,
+        exactGroups: activeExactGroups.length,
+        visualGroups: activeVisualGroups.length,
+        durationGroups: activeDurationGroups.length,
+        nameGroups: activeNameGroups.length,
         folderGroups: folderGroups.length,
         recoverableBytes: computeDeduplicatedRecoverableBytes(groups, { protectedFolders }),
       },
@@ -4957,6 +5086,12 @@
     background: #161b22;
     border-bottom: 1px solid #21262d;
   }
+  .ppd-group-header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
   .ppd-group-title {
     display: flex;
     align-items: center;
@@ -5020,6 +5155,60 @@
   }
   .ppd-protected-panel.collapsed {
     display: none;
+  }
+  .ppd-dismissed-panel {
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ppd-dismissed-panel.collapsed {
+    display: none;
+  }
+  .ppd-dismissed-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ppd-dismissed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .ppd-dismissed-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #161b22;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 6px 9px;
+  }
+  .ppd-dismissed-info {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+    flex-wrap: wrap;
+  }
+  .ppd-dismissed-label {
+    font-size: 12px;
+    color: #e6edf3;
+    word-break: break-word;
+  }
+  .ppd-dismissed-date {
+    font-size: 11px;
+    color: #8b949e;
+    white-space: nowrap;
   }
   .ppd-protected-chips {
     display: flex;
@@ -5571,6 +5760,9 @@
     onRetryPreview = () => {},
     onAddProtectedFolder = () => {},
     onRemoveProtectedFolder = () => {},
+    onDismissGroup = () => {},
+    onRestoreDismissedGroup = () => {},
+    onRestoreAllDismissed = () => {},
     onSelectFolderOverlap = () => {},
     onPageChange = () => {},
   } = {}) {
@@ -6121,6 +6313,40 @@
       },
     });
 
+    // Dismissed ("Not a Duplicate") Restore Panel
+    const restoreAllDismissedBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-sm ppd-btn-warn",
+      type: "button",
+      textContent: "Restore All",
+      disabled: true,
+      onClick: () => onRestoreAllDismissed(),
+    });
+    const dismissedList = createEl(doc, "div", { className: "ppd-dismissed-list" }, [
+      createEl(doc, "span", {
+        className: "ppd-label",
+        textContent:
+          "No dismissed groups yet. Click 'Not a Duplicate' on any group card to hide false positives.",
+      }),
+    ]);
+    const dismissedPanel = createEl(doc, "div", { className: "ppd-dismissed-panel collapsed" }, [
+      createEl(doc, "div", { className: "ppd-dismissed-header" }, [
+        createEl(doc, "span", {
+          className: "ppd-label",
+          textContent: "Dismissed groups stay hidden across refreshes, presets, and rescans until restored.",
+        }),
+        restoreAllDismissedBtn,
+      ]),
+      dismissedList,
+    ]);
+    const toggleDismissedBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Dismissed (0)",
+      onClick: () => {
+        dismissedPanel.classList.toggle("collapsed");
+      },
+    });
+
     const groupsContainer = createEl(doc, "div", { className: "ppd-groups-list" }, [
       createEl(doc, "div", {
         className: "ppd-empty",
@@ -6383,7 +6609,7 @@
     const modal = createEl(doc, "div", { className: "ppd-modal" }, [
       createEl(doc, "div", { className: "ppd-header" }, [
         createEl(doc, "div", { className: "ppd-title-wrap" }, [
-          createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.0" }),
+          createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.1" }),
           cachedBadge,
           recoverableBadge,
           selectedBadge,
@@ -6443,8 +6669,10 @@
             downloadReceiptBtn,
             cancelActionBtn,
             toggleProtectedBtn,
+            toggleDismissedBtn,
           ]),
           protectedPanel,
+          dismissedPanel,
           dhashBar,
         ]),
         groupsContainer,
@@ -6621,10 +6849,76 @@
       }
     }
 
+    function setDismissedGroups(entries = []) {
+      const list = Array.isArray(entries) ? entries : [];
+      toggleDismissedBtn.textContent = `Dismissed (${list.length})`;
+      restoreAllDismissedBtn.disabled = list.length === 0;
+      while (dismissedList.firstChild) {
+        dismissedList.removeChild(dismissedList.firstChild);
+      }
+      if (list.length === 0) {
+        dismissedList.appendChild(
+          createEl(doc, "span", {
+            className: "ppd-label",
+            textContent:
+              "No dismissed groups yet. Click 'Not a Duplicate' on any group card to hide false positives.",
+          })
+        );
+        return;
+      }
+      for (const entry of list) {
+        const tier = typeof entry.tier === "string" ? entry.tier.toLowerCase() : "unknown";
+        const tierBadgeClass =
+          tier === "exact"
+            ? "ppd-tier-badge ppd-tier-exact"
+            : tier === "visual"
+            ? "ppd-tier-badge ppd-tier-visual"
+            : tier === "duration"
+            ? "ppd-tier-badge ppd-tier-duration"
+            : tier === "folders"
+            ? "ppd-tier-badge ppd-tier-folders"
+            : "ppd-tier-badge ppd-tier-name";
+
+        const infoChildren = [
+          createEl(doc, "span", {
+            className: tierBadgeClass,
+            textContent: tier.toUpperCase(),
+          }),
+          createEl(doc, "span", {
+            className: "ppd-dismissed-label",
+            textContent: entry.label || entry.key,
+          }),
+        ];
+        if (entry.dismissedAt) {
+          infoChildren.push(
+            createEl(doc, "span", {
+              className: "ppd-dismissed-date",
+              textContent: formatShortDate(entry.dismissedAt),
+            })
+          );
+        }
+
+        const restoreBtn = createEl(doc, "button", {
+          className: "ppd-btn ppd-btn-sm",
+          type: "button",
+          textContent: "Restore",
+          onClick: () => onRestoreDismissedGroup(entry.key),
+        });
+
+        dismissedList.appendChild(
+          createEl(doc, "div", { className: "ppd-dismissed-row" }, [
+            createEl(doc, "div", { className: "ppd-dismissed-info" }, infoChildren),
+            restoreBtn,
+          ])
+        );
+      }
+    }
+
     function setSelectionSummary({ selectedCount = 0, totalBytes = 0, actionRunning = false } = {}) {
       const count = Number(selectedCount) || 0;
       const bytes = Number(totalBytes) || 0;
       const disabled = Boolean(actionRunning) || count <= 0;
+      selectedBadge.textContent = `Selected: ${count} (${formatByteSize(bytes)})`;
       quarantineBtn.disabled = disabled;
       trashBtn.disabled = disabled;
       quarantineBtn.textContent =
@@ -6687,10 +6981,21 @@
         }),
       ]);
 
-      const headerRight = createEl(doc, "div", {
-        className: "ppd-group-meta",
-        textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${selectedInB > 0 ? ` • ${selectedInB} selected` : ""}`,
+      const dismissFolderBtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-sm",
+        type: "button",
+        title: "Mark this folder pair as Not a Duplicate",
+        textContent: "Not a Duplicate",
+        onClick: () => onDismissGroup(fg),
       });
+
+      const headerRight = createEl(doc, "div", { className: "ppd-group-header-right" }, [
+        createEl(doc, "span", {
+          className: "ppd-group-meta",
+          textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${selectedInB > 0 ? ` • ${selectedInB} selected` : ""}`,
+        }),
+        dismissFolderBtn,
+      ]);
 
       const folderATitle = createEl(doc, "div", { className: "ppd-row" }, [
         createEl(doc, "span", { className: "ppd-label", textContent: "Folder A (Reference)" }),
@@ -6849,10 +7154,21 @@
             );
           }
 
-          const headerRight = createEl(doc, "div", {
-            className: "ppd-group-meta",
-            textContent: `${group.count} items • Recoverable: ${formatByteSize(group.recoverableBytes)}`,
+          const dismissGroupBtn = createEl(doc, "button", {
+            className: "ppd-btn ppd-btn-sm",
+            type: "button",
+            title: "Mark this group as Not a Duplicate",
+            textContent: "Not a Duplicate",
+            onClick: () => onDismissGroup(group),
           });
+
+          const headerRight = createEl(doc, "div", { className: "ppd-group-header-right" }, [
+            createEl(doc, "span", {
+              className: "ppd-group-meta",
+              textContent: `${group.count} items • Recoverable: ${formatByteSize(group.recoverableBytes)}`,
+            }),
+            dismissGroupBtn,
+          ]);
 
           const card = createEl(
             doc,
@@ -6998,6 +7314,7 @@
       setTierCounts,
       setRecoverableSummary,
       setProtectedFolders,
+      setDismissedGroups,
       setSelectionSummary,
       setLatestReceipt,
       renderGroups,
@@ -7040,6 +7357,7 @@
     let cachedFiles = [];
     let quarantineFolderId = "";
     let protectedFolders = [];
+    let dismissedGroups = [];
     let currentPage = 1;
     let detectionResult = detectDuplicateGroups([], { preset: "balanced" });
     let latestReceipt = null;
@@ -7064,6 +7382,7 @@
         quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
         excludeParentIds: quarantineFolderId ? [quarantineFolderId] : [],
         protectedFolders,
+        dismissedGroups,
       });
       const groupIdSet = new Set();
       for (const group of detectionResult.groups) {
@@ -7115,6 +7434,7 @@
       });
       ui.setRecoverableSummary(detectionResult.stats.recoverableBytes || 0);
       ui.setProtectedFolders(protectedFolders);
+      ui.setDismissedGroups(dismissedGroups);
       ui.setSelectionSummary({
         selectedCount: lockCheck.selectedCount,
         totalBytes: lockCheck.totalBytes,
@@ -7138,17 +7458,20 @@
 
     async function recomputeFromCache(ui) {
       try {
-        const [files, lastScan, receipt, storedQuarantineId, storedProtected] = await Promise.all([
-          cacheDb.getAllFiles(),
-          cacheDb.getMeta("lastScan"),
-          cacheDb.getLatestReceipt(),
-          cacheDb.getMeta("quarantineFolderId"),
-          cacheDb.getProtectedFolders(),
-        ]);
+        const [files, lastScan, receipt, storedQuarantineId, storedProtected, storedDismissed] =
+          await Promise.all([
+            cacheDb.getAllFiles(),
+            cacheDb.getMeta("lastScan"),
+            cacheDb.getLatestReceipt(),
+            cacheDb.getMeta("quarantineFolderId"),
+            cacheDb.getProtectedFolders(),
+            cacheDb.getDismissedGroups(),
+          ]);
         cachedFiles = files;
         latestReceipt = receipt;
         quarantineFolderId = typeof storedQuarantineId === "string" ? storedQuarantineId : "";
         protectedFolders = normalizeProtectedFolders(storedProtected);
+        dismissedGroups = Array.isArray(storedDismissed) ? storedDismissed : [];
         ui.setCacheCount(files.length, lastScan);
 
         runDetectionAndPruneSelection();
@@ -7596,6 +7919,9 @@
           if (parsed.data.meta && Array.isArray(parsed.data.meta.protectedFolders)) {
             await cacheDb.setProtectedFolders(parsed.data.meta.protectedFolders);
           }
+          if (parsed.data.meta && Array.isArray(parsed.data.meta.dismissedGroups)) {
+            await cacheDb.setDismissedGroups(parsed.data.meta.dismissedGroups);
+          }
           await recomputeFromCache(ui);
           ui.setStatus(`Imported ${importedCount} files into IndexedDB cache.`);
         } catch (err) {
@@ -7721,6 +8047,54 @@
           ui.setStatus(`Removed protected folder: ${folderPath}`);
         } catch (err) {
           ui.setStatus(`Failed to update protected folders: ${err.message}`);
+        }
+      },
+      async onDismissGroup(group) {
+        const key = computeGroupDismissKey(group);
+        if (!key) return;
+
+        for (const id of getGroupMemberIds(group)) {
+          selection.setSelected(id, false);
+        }
+
+        const entry = {
+          key,
+          tier: typeof group.tier === "string" && group.tier ? group.tier : "unknown",
+          label: typeof group.label === "string" && group.label ? group.label : key,
+          dismissedAt: new Date().toISOString(),
+        };
+        const next = [...dismissedGroups.filter((d) => d.key !== key), entry];
+        try {
+          dismissedGroups = await cacheDb.setDismissedGroups(next);
+          runDetectionAndPruneSelection();
+          renderReviewState(ui);
+          ui.setStatus(`Marked as Not a Duplicate: ${entry.label}`);
+        } catch (err) {
+          ui.setStatus(`Failed to save dismissed group: ${err.message}`);
+        }
+      },
+      async onRestoreDismissedGroup(key) {
+        const targetKey = typeof key === "string" ? key.trim() : "";
+        if (!targetKey) return;
+        const next = dismissedGroups.filter((d) => d.key !== targetKey);
+        try {
+          dismissedGroups = await cacheDb.setDismissedGroups(next);
+          runDetectionAndPruneSelection();
+          renderReviewState(ui);
+          ui.setStatus("Restored dismissed group back into duplicate review.");
+        } catch (err) {
+          ui.setStatus(`Failed to restore dismissed group: ${err.message}`);
+        }
+      },
+      async onRestoreAllDismissed() {
+        if (dismissedGroups.length === 0) return;
+        try {
+          dismissedGroups = await cacheDb.setDismissedGroups([]);
+          runDetectionAndPruneSelection();
+          renderReviewState(ui);
+          ui.setStatus("Restored all dismissed groups.");
+        } catch (err) {
+          ui.setStatus(`Failed to restore dismissed groups: ${err.message}`);
         }
       },
       onClearSelection() {

@@ -314,6 +314,12 @@ const SHADOW_STYLES = `
   background: #161b22;
   border-bottom: 1px solid #21262d;
 }
+.ppd-group-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .ppd-group-title {
   display: flex;
   align-items: center;
@@ -377,6 +383,60 @@ const SHADOW_STYLES = `
 }
 .ppd-protected-panel.collapsed {
   display: none;
+}
+.ppd-dismissed-panel {
+  background: #0d1117;
+  border: 1px solid #21262d;
+  border-radius: 6px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ppd-dismissed-panel.collapsed {
+  display: none;
+}
+.ppd-dismissed-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ppd-dismissed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.ppd-dismissed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #161b22;
+  border: 1px solid #21262d;
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+.ppd-dismissed-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.ppd-dismissed-label {
+  font-size: 12px;
+  color: #e6edf3;
+  word-break: break-word;
+}
+.ppd-dismissed-date {
+  font-size: 11px;
+  color: #8b949e;
+  white-space: nowrap;
 }
 .ppd-protected-chips {
   display: flex;
@@ -928,6 +988,9 @@ export function createShadowUI({
   onRetryPreview = () => {},
   onAddProtectedFolder = () => {},
   onRemoveProtectedFolder = () => {},
+  onDismissGroup = () => {},
+  onRestoreDismissedGroup = () => {},
+  onRestoreAllDismissed = () => {},
   onSelectFolderOverlap = () => {},
   onPageChange = () => {},
 } = {}) {
@@ -1478,6 +1541,40 @@ export function createShadowUI({
     },
   });
 
+  // Dismissed ("Not a Duplicate") Restore Panel
+  const restoreAllDismissedBtn = createEl(doc, "button", {
+    className: "ppd-btn ppd-btn-sm ppd-btn-warn",
+    type: "button",
+    textContent: "Restore All",
+    disabled: true,
+    onClick: () => onRestoreAllDismissed(),
+  });
+  const dismissedList = createEl(doc, "div", { className: "ppd-dismissed-list" }, [
+    createEl(doc, "span", {
+      className: "ppd-label",
+      textContent:
+        "No dismissed groups yet. Click 'Not a Duplicate' on any group card to hide false positives.",
+    }),
+  ]);
+  const dismissedPanel = createEl(doc, "div", { className: "ppd-dismissed-panel collapsed" }, [
+    createEl(doc, "div", { className: "ppd-dismissed-header" }, [
+      createEl(doc, "span", {
+        className: "ppd-label",
+        textContent: "Dismissed groups stay hidden across refreshes, presets, and rescans until restored.",
+      }),
+      restoreAllDismissedBtn,
+    ]),
+    dismissedList,
+  ]);
+  const toggleDismissedBtn = createEl(doc, "button", {
+    className: "ppd-btn",
+    type: "button",
+    textContent: "Dismissed (0)",
+    onClick: () => {
+      dismissedPanel.classList.toggle("collapsed");
+    },
+  });
+
   const groupsContainer = createEl(doc, "div", { className: "ppd-groups-list" }, [
     createEl(doc, "div", {
       className: "ppd-empty",
@@ -1740,7 +1837,7 @@ export function createShadowUI({
   const modal = createEl(doc, "div", { className: "ppd-modal" }, [
     createEl(doc, "div", { className: "ppd-header" }, [
       createEl(doc, "div", { className: "ppd-title-wrap" }, [
-        createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.0" }),
+        createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.1" }),
         cachedBadge,
         recoverableBadge,
         selectedBadge,
@@ -1800,8 +1897,10 @@ export function createShadowUI({
           downloadReceiptBtn,
           cancelActionBtn,
           toggleProtectedBtn,
+          toggleDismissedBtn,
         ]),
         protectedPanel,
+        dismissedPanel,
         dhashBar,
       ]),
       groupsContainer,
@@ -1978,10 +2077,76 @@ export function createShadowUI({
     }
   }
 
+  function setDismissedGroups(entries = []) {
+    const list = Array.isArray(entries) ? entries : [];
+    toggleDismissedBtn.textContent = `Dismissed (${list.length})`;
+    restoreAllDismissedBtn.disabled = list.length === 0;
+    while (dismissedList.firstChild) {
+      dismissedList.removeChild(dismissedList.firstChild);
+    }
+    if (list.length === 0) {
+      dismissedList.appendChild(
+        createEl(doc, "span", {
+          className: "ppd-label",
+          textContent:
+            "No dismissed groups yet. Click 'Not a Duplicate' on any group card to hide false positives.",
+        })
+      );
+      return;
+    }
+    for (const entry of list) {
+      const tier = typeof entry.tier === "string" ? entry.tier.toLowerCase() : "unknown";
+      const tierBadgeClass =
+        tier === "exact"
+          ? "ppd-tier-badge ppd-tier-exact"
+          : tier === "visual"
+          ? "ppd-tier-badge ppd-tier-visual"
+          : tier === "duration"
+          ? "ppd-tier-badge ppd-tier-duration"
+          : tier === "folders"
+          ? "ppd-tier-badge ppd-tier-folders"
+          : "ppd-tier-badge ppd-tier-name";
+
+      const infoChildren = [
+        createEl(doc, "span", {
+          className: tierBadgeClass,
+          textContent: tier.toUpperCase(),
+        }),
+        createEl(doc, "span", {
+          className: "ppd-dismissed-label",
+          textContent: entry.label || entry.key,
+        }),
+      ];
+      if (entry.dismissedAt) {
+        infoChildren.push(
+          createEl(doc, "span", {
+            className: "ppd-dismissed-date",
+            textContent: formatShortDate(entry.dismissedAt),
+          })
+        );
+      }
+
+      const restoreBtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-sm",
+        type: "button",
+        textContent: "Restore",
+        onClick: () => onRestoreDismissedGroup(entry.key),
+      });
+
+      dismissedList.appendChild(
+        createEl(doc, "div", { className: "ppd-dismissed-row" }, [
+          createEl(doc, "div", { className: "ppd-dismissed-info" }, infoChildren),
+          restoreBtn,
+        ])
+      );
+    }
+  }
+
   function setSelectionSummary({ selectedCount = 0, totalBytes = 0, actionRunning = false } = {}) {
     const count = Number(selectedCount) || 0;
     const bytes = Number(totalBytes) || 0;
     const disabled = Boolean(actionRunning) || count <= 0;
+    selectedBadge.textContent = `Selected: ${count} (${formatByteSize(bytes)})`;
     quarantineBtn.disabled = disabled;
     trashBtn.disabled = disabled;
     quarantineBtn.textContent =
@@ -2044,10 +2209,21 @@ export function createShadowUI({
       }),
     ]);
 
-    const headerRight = createEl(doc, "div", {
-      className: "ppd-group-meta",
-      textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${selectedInB > 0 ? ` • ${selectedInB} selected` : ""}`,
+    const dismissFolderBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-sm",
+      type: "button",
+      title: "Mark this folder pair as Not a Duplicate",
+      textContent: "Not a Duplicate",
+      onClick: () => onDismissGroup(fg),
     });
+
+    const headerRight = createEl(doc, "div", { className: "ppd-group-header-right" }, [
+      createEl(doc, "span", {
+        className: "ppd-group-meta",
+        textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${selectedInB > 0 ? ` • ${selectedInB} selected` : ""}`,
+      }),
+      dismissFolderBtn,
+    ]);
 
     const folderATitle = createEl(doc, "div", { className: "ppd-row" }, [
       createEl(doc, "span", { className: "ppd-label", textContent: "Folder A (Reference)" }),
@@ -2206,10 +2382,21 @@ export function createShadowUI({
           );
         }
 
-        const headerRight = createEl(doc, "div", {
-          className: "ppd-group-meta",
-          textContent: `${group.count} items • Recoverable: ${formatByteSize(group.recoverableBytes)}`,
+        const dismissGroupBtn = createEl(doc, "button", {
+          className: "ppd-btn ppd-btn-sm",
+          type: "button",
+          title: "Mark this group as Not a Duplicate",
+          textContent: "Not a Duplicate",
+          onClick: () => onDismissGroup(group),
         });
+
+        const headerRight = createEl(doc, "div", { className: "ppd-group-header-right" }, [
+          createEl(doc, "span", {
+            className: "ppd-group-meta",
+            textContent: `${group.count} items • Recoverable: ${formatByteSize(group.recoverableBytes)}`,
+          }),
+          dismissGroupBtn,
+        ]);
 
         const card = createEl(
           doc,
@@ -2355,6 +2542,7 @@ export function createShadowUI({
     setTierCounts,
     setRecoverableSummary,
     setProtectedFolders,
+    setDismissedGroups,
     setSelectionSummary,
     setLatestReceipt,
     renderGroups,
