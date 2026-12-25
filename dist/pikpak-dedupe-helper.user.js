@@ -6621,6 +6621,29 @@
       }
     }
 
+    function setSelectionSummary({ selectedCount = 0, totalBytes = 0, actionRunning = false } = {}) {
+      const count = Number(selectedCount) || 0;
+      const bytes = Number(totalBytes) || 0;
+      const disabled = Boolean(actionRunning) || count <= 0;
+      quarantineBtn.disabled = disabled;
+      trashBtn.disabled = disabled;
+      quarantineBtn.textContent =
+        count > 0
+          ? `Quarantine (${count} • ${formatByteSize(bytes)})`
+          : "Quarantine (_Duplicates_Review)";
+      trashBtn.textContent = count > 0 ? `Move to Trash (${count})` : "Move to Trash";
+    }
+
+    function setLatestReceipt(receipt, { actionRunning = false } = {}) {
+      const items = receipt && Array.isArray(receipt.items) ? receipt.items : [];
+      const hasItems = items.length > 0;
+      undoMoveBtn.disabled = Boolean(actionRunning) || !hasItems;
+      downloadReceiptBtn.disabled = !hasItems;
+      undoMoveBtn.textContent = hasItems
+        ? `1-Click Undo Move (${items.length})`
+        : "1-Click Undo Move";
+    }
+
     function buildPaginationBar(win) {
       const prevBtn = createEl(doc, "button", {
         className: "ppd-btn ppd-btn-sm",
