@@ -3,6 +3,8 @@
 ## Overall Goal & Live Counts
 - **Goal**: Smart Video Deduplicator userscript for PikPak Web (M1–M4).
 - **Stage**: Milestone 4 complete — final **v2.0.0** release shipped.
+- **Repo**: https://github.com/lucaslantis/pikpak-dedupe-helper (public, `UNLICENSED` / All Rights Reserved).
+- **Release Commit**: `cebca48` (`cebca481a0e0df717d7888b13758ac9faf388283`).
 - **Bundle**: `dist/pikpak-dedupe-helper.user.js` (`2.0.0`, 8 modules, 252,404 bytes, `@grant GM_xmlhttpRequest`, `@connect *`).
 - **Tests**: 48/48 passing (`dedupe`: 9, `crawler`: 8, `milestone2`: 16, `dhash`: 8, `milestone4`: 7).
 - **Rollback**: `.backup-v1/` (v1 files preserved; root v1 parity untouched at 9/9).
