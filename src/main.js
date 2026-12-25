@@ -20,6 +20,7 @@ import {
 } from "./cache-db.js";
 import { createThumbnailHasher, groupVisualDuplicates } from "./dedupe-dhash.js";
 import {
+  normalizeFolderPath,
   normalizeProtectedFolderPrefix,
   normalizeProtectedFolders,
   extractItemFolderPath,
@@ -52,6 +53,48 @@ function triggerJsonDownload(filename, dataObj) {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Validates that a folder target is safe to trash as a whole folder.
+ * Rejects empty/missing parentId, root "/", quarantine folder (by ID or path),
+ * and any Protected Folder.
+ */
+export function validateTrashFolderTarget(
+  folder,
+  {
+    protectedFolders = [],
+    quarantineFolderId = "",
+    quarantineFolderName = DEFAULT_QUARANTINE_FOLDER_NAME,
+  } = {}
+) {
+  if (!folder || typeof folder !== "object") {
+    return { ok: false, reason: "Invalid folder target." };
+  }
+  const parentId = typeof folder.parentId === "string" ? folder.parentId.trim() : "";
+  if (!parentId) {
+    return { ok: false, reason: "Cannot trash folder without a valid PikPak folder ID." };
+  }
+  const normPath = normalizeFolderPath(folder.path);
+  if (!normPath || normPath === "/") {
+    return { ok: false, reason: "Cannot trash root folder '/'." };
+  }
+  const cleanQuarantineId =
+    typeof quarantineFolderId === "string" ? quarantineFolderId.trim() : "";
+  if (cleanQuarantineId && parentId === cleanQuarantineId) {
+    return { ok: false, reason: "Cannot trash the Quarantine folder." };
+  }
+  const quarantinePrefix = normalizeProtectedFolderPrefix(quarantineFolderName);
+  if (quarantinePrefix && isPathProtected(normPath, [quarantinePrefix])) {
+    return { ok: false, reason: `Cannot trash Quarantine folder "${normPath}".` };
+  }
+  if (isPathProtected(normPath, protectedFolders)) {
+    return {
+      ok: false,
+      reason: `Blocked: "${normPath}" is a Protected Folder. Remove it from Protected Folders first.`,
+    };
+  }
+  return { ok: true, reason: "", parentId, path: normPath };
 }
 
 /**
@@ -391,6 +434,8 @@ export function initApp() {
       totalCachedFiles: cachedFiles.length,
       totalAllGroups: detectionResult.stats.totalGroups,
       protectedFolders,
+      quarantineFolderId,
+      quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
       selectedSet: selection.selectedIds,
       offendingGroupKeys,
       sortItemsFn: (items) => sortDuplicateItems(items, filterState.sortBy),
@@ -669,6 +714,81 @@ export function initApp() {
         for (const id of trashedIds) selection.setSelected(id, false);
       }
       finalStatus = `Move to Trash failed after ${trashedIds.length} files: ${err && err.message ? err.message : String(err)}`;
+      ui.setStatus(finalStatus);
+    } finally {
+      activeActionController = null;
+      ui.setActionRunning(false);
+      await recomputeFromMemory(ui, { statusMessage: finalStatus });
+    }
+  }
+
+  async function executeTrashFolder(ui, folderGroup, side = "B") {
+    if (activeActionController) return;
+    const normSide = side === "A" ? "A" : "B";
+    const folder = normSide === "A" ? folderGroup && folderGroup.folderA : folderGroup && folderGroup.folderB;
+    const guard = validateTrashFolderTarget(folder, {
+      protectedFolders,
+      quarantineFolderId,
+      quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+    });
+    if (!guard.ok) {
+      ui.setStatus(guard.reason);
+      return;
+    }
+
+    activeActionController = createActionController();
+    ui.setActionRunning(true);
+    ui.hideAuthPause();
+    ui.setStatus(`Moving folder "${guard.path}" to PikPak Trash...`);
+
+    const onRetry = ({ attempt, maxRetries, delayMs, status }) => {
+      ui.setStatus(
+        `Folder trash rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+      );
+    };
+    const onAuthPause = ({ message }) => {
+      ui.showAuthPause(message);
+      ui.setStatus("Folder trash paused: waiting for refreshed PikPak session/captcha.");
+    };
+
+    let finalStatus = "";
+    try {
+      const res = await batchTrashFiles({
+        apiBase,
+        ids: [guard.parentId],
+        controller: activeActionController,
+        onRetry,
+        onAuthPause,
+      });
+      ui.hideAuthPause();
+
+      if (res.cancelled) {
+        finalStatus = `Trash folder "${guard.path}" cancelled.`;
+      } else if (res.trashedIds.includes(guard.parentId)) {
+        const folderPathLower = guard.path.toLowerCase();
+        const prefixLower = `${folderPathLower}/`;
+        const removedIds = [];
+        for (const f of cachedFiles) {
+          if (!f || !f.id) continue;
+          if (
+            f.parent_id === guard.parentId ||
+            normalizeFolderPath(f.path).toLowerCase().startsWith(prefixLower)
+          ) {
+            removedIds.push(f.id);
+          }
+        }
+        if (removedIds.length > 0) {
+          await cacheDb.removeFilesByIds(removedIds);
+          removeFilesInMemory(removedIds);
+          for (const id of removedIds) selection.setSelected(id, false);
+        }
+        finalStatus = `Moved folder "${guard.path}" to PikPak Trash (removed ${removedIds.length} cached file(s)).`;
+      } else {
+        finalStatus = `Folder "${guard.path}" was not trashed.`;
+      }
+      ui.setStatus(finalStatus);
+    } catch (err) {
+      finalStatus = `Trash folder "${guard.path}" failed: ${err && err.message ? err.message : String(err)}`;
       ui.setStatus(finalStatus);
     } finally {
       activeActionController = null;
@@ -1044,9 +1164,11 @@ export function initApp() {
         res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
       ui.setStatus(`Inverted selection (${res.totalSelected} selected${protNote}).`);
     },
-    onSelectFolderOverlap(folderGroup) {
+    onSelectFolderOverlap(folderGroup, target = "B") {
+      const side = target === "A" ? "A" : "B";
+      const targetFolder = side === "A" ? folderGroup.folderA : folderGroup.folderB;
       const res = selection.selectFolderOverlap(folderGroup, {
-        target: "B",
+        target: side,
         protectedFolders,
         allGroups: detectionResult.groups,
       });
@@ -1056,8 +1178,35 @@ export function initApp() {
       if (res.skippedLock > 0) notes.push(`${res.skippedLock} skipped by All-Copies Lock`);
       const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
       ui.setStatus(
-        `Selected ${res.selected} shared copy(ies) in ${folderGroup.folderB.path}${suffix}.`
+        `Selected ${res.selected} shared copy(ies) in ${targetFolder.path}${suffix}.`
       );
+    },
+    onRequestTrashFolder(folderGroup, side = "B") {
+      if (activeActionController) return;
+      const normSide = side === "A" ? "A" : "B";
+      const folder = normSide === "A" ? folderGroup && folderGroup.folderA : folderGroup && folderGroup.folderB;
+      const sharedFiles =
+        normSide === "A"
+          ? (folderGroup && folderGroup.sharedFilesA) || []
+          : (folderGroup && folderGroup.sharedFilesB) || [];
+
+      const guard = validateTrashFolderTarget(folder, {
+        protectedFolders,
+        quarantineFolderId,
+        quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+      });
+      if (!guard.ok) {
+        ui.setStatus(guard.reason);
+        return;
+      }
+
+      ui.openConfirmModal({
+        mode: "trash-folder",
+        folder,
+        sharedFiles,
+        side: normSide,
+        onConfirm: () => executeTrashFolder(ui, folderGroup, normSide),
+      });
     },
     async onAddProtectedFolder(rawPath) {
       const clean = normalizeProtectedFolderPrefix(rawPath);

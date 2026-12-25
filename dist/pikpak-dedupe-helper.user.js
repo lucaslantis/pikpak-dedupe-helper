@@ -4246,9 +4246,18 @@
         items
       );
       exactGroups.push(group);
-      // Keep only 1 canonical representative (group.items[0]) for Tiers 3 & 4
-      for (let i = 1; i < group.items.length; i += 1) {
-        collapsedCloneIds.add(group.items[i].id);
+      // Keep only 1 canonical representative for Tiers 2–4 (prefer protected copy if present)
+      let canonical = group.items[0];
+      if (Array.isArray(protectedFolders) && protectedFolders.length > 0) {
+        const protectedItem = group.items.find((it) => isPathProtected(it, protectedFolders));
+        if (protectedItem) {
+          canonical = protectedItem;
+        }
+      }
+      for (let i = 0; i < group.items.length; i += 1) {
+        if (group.items[i].id !== canonical.id) {
+          collapsedCloneIds.add(group.items[i].id);
+        }
       }
     }
 
@@ -4824,6 +4833,15 @@
 
     const hasProtected = Array.isArray(protectedFolders) && protectedFolders.length > 0;
 
+    // Pre-deselect any protected target items so exact-backup & unselected counts stay invariant during the loop
+    if (hasProtected) {
+      for (const item of targetFiles) {
+        if (item && item.id && isPathProtected(item, protectedFolders)) {
+          selectedSet.delete(item.id);
+        }
+      }
+    }
+
     // Build target ID set so we only index relevant groups from allGroups
     const targetIdSet = new Set();
     for (const item of targetFiles) {
@@ -4851,10 +4869,38 @@
       }
     }
 
-    // O(1) Guard 2: index only groups containing at least one target ID and precompute unselected counts
+    // Precompute which item IDs belong to an exact group with >= 1 unselected item.
+    // Since Guard 2 never lets any exact group drop from >= 1 to 0 unselected items,
+    // this set remains invariant throughout the selection loop below.
+    const exactBackedUpIds = new Set();
+    const groupList = Array.isArray(allGroups) ? allGroups : [];
+    for (let gi = 0; gi < groupList.length; gi += 1) {
+      const g = groupList[gi];
+      if (!g || g.tier !== "exact") continue;
+      const items = Array.isArray(g.items) ? g.items : [];
+      let hasUnselected = false;
+      for (let i = 0; i < items.length; i += 1) {
+        const it = items[i];
+        if (it && it.id && !selectedSet.has(it.id)) {
+          hasUnselected = true;
+          break;
+        }
+      }
+      if (!hasUnselected) continue;
+      for (let i = 0; i < items.length; i += 1) {
+        const it = items[i];
+        if (it && it.id) {
+          exactBackedUpIds.add(it.id);
+        }
+      }
+    }
+
+    // O(1) Guard 2: index only groups containing at least one target ID and precompute unselected counts.
+    // Exact groups are always strictly guarded; fuzzy groups are guarded only if >= 1 item lacks an unselected exact backup.
     const groupsByItemId = new Map();
     const unselectedCountByGroup = new Map();
-    for (const g of Array.isArray(allGroups) ? allGroups : []) {
+    for (let gi = 0; gi < groupList.length; gi += 1) {
+      const g = groupList[gi];
       const items = Array.isArray(g && g.items) ? g.items : [];
       let hasTarget = false;
       for (let i = 0; i < items.length; i += 1) {
@@ -4866,14 +4912,24 @@
       }
       if (!hasTarget) continue;
 
+      const isExact = g.tier === "exact";
       let unselectedCount = 0;
+      let hasUnbackedItem = isExact;
       for (let i = 0; i < items.length; i += 1) {
         const it = items[i];
         if (!it || !it.id) continue;
         if (!selectedSet.has(it.id)) {
           unselectedCount += 1;
         }
-        if (targetIdSet.has(it.id)) {
+        if (!hasUnbackedItem && !exactBackedUpIds.has(it.id)) {
+          hasUnbackedItem = true;
+        }
+      }
+      if (!isExact && !hasUnbackedItem) continue;
+
+      for (let i = 0; i < items.length; i += 1) {
+        const it = items[i];
+        if (it && it.id && targetIdSet.has(it.id)) {
           let list = groupsByItemId.get(it.id);
           if (!list) {
             list = [];
@@ -4892,22 +4948,6 @@
     for (const item of targetFiles) {
       if (!item || !item.id) continue;
       if (hasProtected && isPathProtected(item, protectedFolders)) {
-        if (selectedSet.delete(item.id)) {
-          const protGroups = groupsByItemId.get(item.id);
-          if (protGroups) {
-            for (let i = 0; i < protGroups.length; i += 1) {
-              const g = protGroups[i];
-              unselectedCountByGroup.set(g, (unselectedCountByGroup.get(g) || 0) + 1);
-            }
-          }
-          if (counterpartIdToHash.has(item.id)) {
-            const ch = counterpartIdToHash.get(item.id);
-            unselectedCounterpartCountByHash.set(
-              ch,
-              (unselectedCounterpartCountByHash.get(ch) || 0) + 1
-            );
-          }
-        }
         skippedProtected += 1;
         continue;
       }
@@ -4972,18 +5012,43 @@
 
   /**
    * Hard All-Copies Deletion Lock:
-   * Refuses any batchMove or batchTrash if EVERY file in any duplicate group is selected.
+   * - Tier 1 ("exact"): ALWAYS strictly blocked if EVERY file in the group is selected.
+   * - Fuzzy tiers ("visual"/"duration"/"name"): blocked if every file in the group is selected
+   *   AND at least one item in that group lacks an unselected Tier 1 ("exact") backup.
    */
   function checkAllCopiesLock(groups, selectedSet) {
+    const groupList = Array.isArray(groups) ? groups : [];
+    const exactBackedUpIds = new Set();
+
+    for (const group of groupList) {
+      if (!group || group.tier !== "exact") continue;
+      const items = Array.isArray(group.items) ? group.items : [];
+      if (items.length === 0) continue;
+      let hasUnselected = false;
+      for (const item of items) {
+        if (item && item.id && !selectedSet.has(item.id)) {
+          hasUnselected = true;
+          break;
+        }
+      }
+      if (!hasUnselected) continue;
+      for (const item of items) {
+        if (item && item.id) {
+          exactBackedUpIds.add(item.id);
+        }
+      }
+    }
+
     const offendingGroupKeys = [];
     const selectedItemMap = new Map();
     const knownItemIds = new Set();
 
-    for (const group of Array.isArray(groups) ? groups : []) {
+    for (const group of groupList) {
       const items = Array.isArray(group.items) ? group.items : [];
       if (items.length === 0) continue;
 
       let selectedInGroup = 0;
+      let hasUnbackedItem = group.tier === "exact";
       for (const item of items) {
         knownItemIds.add(item.id);
         if (selectedSet.has(item.id)) {
@@ -4992,9 +5057,12 @@
             selectedItemMap.set(item.id, item);
           }
         }
+        if (!hasUnbackedItem && !exactBackedUpIds.has(item.id)) {
+          hasUnbackedItem = true;
+        }
       }
 
-      if (selectedInGroup === items.length) {
+      if (selectedInGroup === items.length && hasUnbackedItem) {
         offendingGroupKeys.push(group.key);
       }
     }
@@ -6078,6 +6146,7 @@
     onRestoreDismissedGroup = () => {},
     onRestoreAllDismissed = () => {},
     onSelectFolderOverlap = () => {},
+    onRequestTrashFolder = () => {},
     onPageChange = () => {},
   } = {}) {
     const host = doc.createElement("div");
@@ -6735,21 +6804,52 @@
     ]);
 
     function openConfirmModal({
-      title,
-      summary,
+      mode = "default",
+      folder = null,
+      sharedFiles = [],
+      side = "B",
+      title = "",
+      summary = "",
       extraNote = "",
-      proceedLabel = "Confirm",
+      proceedLabel = "",
       proceedClass = "ppd-btn ppd-btn-danger",
       lockBlocked = false,
       lockMessage = "",
       onConfirm = null,
     }) {
-      confirmTitle.textContent = title;
-      confirmSummary.textContent = summary;
-      confirmNote.textContent = extraNote || "";
-      confirmNote.classList.toggle("visible", Boolean(extraNote));
-      confirmProceedBtn.textContent = proceedLabel;
-      confirmProceedBtn.className = proceedClass;
+      let resolvedTitle = title;
+      let resolvedSummary = summary;
+      let resolvedNote = extraNote || "";
+      let resolvedProceedLabel = proceedLabel || "Confirm";
+      let resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
+
+      if (mode === "trash-folder" && folder) {
+        const sideLabel = side === "A" ? "Folder A" : "Folder B";
+        const totalFiles = Math.max(0, Number(folder.fileCount) || 0);
+        const sharedCount = Array.isArray(sharedFiles) ? sharedFiles.length : 0;
+        const uniqueFiles = Math.max(0, totalFiles - sharedCount);
+        const folderPath = folder.path || "/";
+        const totalSizeLabel = formatByteSize(folder.totalBytes || 0);
+
+        resolvedTitle = title || `Confirm Trash ${sideLabel}`;
+        resolvedSummary =
+          summary ||
+          `Move entire folder "${folderPath}" (${totalFiles} total file(s), ${sharedCount} shared file(s), ${totalSizeLabel}) to PikPak Trash. Any subfolders inside it will also move to PikPak Trash (recoverable from PikPak Trash).`;
+        resolvedNote =
+          extraNote ||
+          (uniqueFiles > 0
+            ? `WARNING: This folder has ${uniqueFiles} non-shared file(s) that will ALSO be moved to PikPak Trash!`
+            : `Note: Any subfolders inside "${folderPath}" will also move to PikPak Trash (recoverable from PikPak Trash).`);
+        resolvedProceedLabel = proceedLabel || `Trash ${sideLabel}`;
+        resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
+      }
+
+      confirmTitle.textContent = resolvedTitle;
+      confirmSummary.textContent = resolvedSummary;
+      confirmNote.textContent = resolvedNote;
+      confirmNote.classList.toggle("visible", Boolean(resolvedNote));
+      confirmProceedBtn.textContent = resolvedProceedLabel;
+      confirmProceedBtn.className = resolvedProceedClass;
       confirmProceedBtn.disabled = Boolean(lockBlocked);
       confirmLockAlert.textContent = lockMessage;
       confirmLockAlert.classList.toggle("visible", Boolean(lockBlocked && lockMessage));
@@ -7313,13 +7413,48 @@
       return createEl(doc, "div", { className: "ppd-pagination" }, [prevBtn, info, nextBtn]);
     }
 
-    function renderFolderCard(fg, protectedFolders, selectedSet) {
+    function isFolderTrashDisabled(folder, isProtectedFlag, quarantineFolderId, quarantinePrefix) {
+      if (!folder || typeof folder !== "object") return true;
+      if (isProtectedFlag) return true;
+      const pid = typeof folder.parentId === "string" ? folder.parentId.trim() : "";
+      if (!pid) return true;
+      const normPath = normalizeFolderPath(folder.path);
+      if (!normPath || normPath === "/") return true;
+      if (quarantineFolderId && pid === quarantineFolderId) return true;
+      if (quarantinePrefix && isPathProtected(normPath, [quarantinePrefix])) return true;
+      return false;
+    }
+
+    function renderFolderCard(
+      fg,
+      protectedFolders,
+      selectedSet,
+      { quarantineFolderId = "", quarantineFolderName = "_Duplicates_Review" } = {}
+    ) {
       const hasProtected = Array.isArray(protectedFolders) && protectedFolders.length > 0;
       const protA = hasProtected && isPathProtected(fg.folderA.path, protectedFolders);
       const protB = hasProtected && isPathProtected(fg.folderB.path, protectedFolders);
+      const quarantinePrefix = normalizeProtectedFolderPrefix(quarantineFolderName);
       const jaccardPct = Math.round((Number(fg.jaccard) || 0) * 100);
       const containmentPct = Math.round((Number(fg.containment) || 0) * 100);
+      const sharedA = fg.sharedFilesA || [];
       const sharedB = fg.sharedFilesB || [];
+
+      let selectedInA = 0;
+      for (let i = 0; i < sharedA.length; i += 1) {
+        if (selectedSet.has(sharedA[i].id)) selectedInA += 1;
+      }
+      let selectableInA = 0;
+      if (!hasProtected) {
+        selectableInA = sharedA.length;
+      } else if (protA) {
+        selectableInA = 0;
+      } else {
+        for (let i = 0; i < sharedA.length; i += 1) {
+          if (!isPathProtected(sharedA[i], protectedFolders)) selectableInA += 1;
+        }
+      }
+
       let selectedInB = 0;
       for (let i = 0; i < sharedB.length; i += 1) {
         if (selectedSet.has(sharedB[i].id)) selectedInB += 1;
@@ -7334,6 +7469,8 @@
           if (!isPathProtected(sharedB[i], protectedFolders)) selectableInB += 1;
         }
       }
+
+      const totalSelectedInPair = selectedInA + selectedInB;
 
       const headerLeft = createEl(doc, "div", { className: "ppd-group-title" }, [
         createEl(doc, "span", {
@@ -7356,7 +7493,7 @@
       const headerRight = createEl(doc, "div", { className: "ppd-group-header-right" }, [
         createEl(doc, "span", {
           className: "ppd-group-meta",
-          textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${selectedInB > 0 ? ` • ${selectedInB} selected` : ""}`,
+          textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${totalSelectedInPair > 0 ? ` • ${totalSelectedInPair} selected` : ""}`,
         }),
         dismissFolderBtn,
       ]);
@@ -7388,24 +7525,65 @@
         }),
       ]);
 
-      const sampleNames = (fg.sharedFilesB || [])
+      const sampleNames = sharedB
         .slice(0, 5)
         .map((f) => f.name)
         .join(", ");
-      const remaining = Math.max(0, (fg.sharedFilesB || []).length - 5);
+      const remaining = Math.max(0, sharedB.length - 5);
       const sampleText = sampleNames
         ? `Shared copies in Folder B: ${sampleNames}${remaining > 0 ? ` (+${remaining} more)` : ""}`
         : "";
 
+      const selectABtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-info ppd-btn-sm",
+        type: "button",
+        textContent: protA
+          ? "Folder A Protected"
+          : `Select shared copies in Folder A (${selectableInA})`,
+        disabled: protA || selectableInA === 0,
+        onClick: () => onSelectFolderOverlap(fg, "A"),
+      });
+
       const selectBBtn = createEl(doc, "button", {
         className: "ppd-btn ppd-btn-info ppd-btn-sm",
         type: "button",
-        textContent: protB || selectableInB === 0 ? "Folder B Protected" : `Select shared copies in Folder B (${selectableInB})`,
+        textContent: protB
+          ? "Folder B Protected"
+          : `Select shared copies in Folder B (${selectableInB})`,
         disabled: protB || selectableInB === 0,
-        onClick: () => onSelectFolderOverlap(fg),
+        onClick: () => onSelectFolderOverlap(fg, "B"),
       });
 
-      const actionButtons = [selectBBtn];
+      const trashADisabled = isFolderTrashDisabled(
+        fg.folderA,
+        protA,
+        quarantineFolderId,
+        quarantinePrefix
+      );
+      const trashBDisabled = isFolderTrashDisabled(
+        fg.folderB,
+        protB,
+        quarantineFolderId,
+        quarantinePrefix
+      );
+
+      const trashABtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-danger ppd-btn-sm",
+        type: "button",
+        textContent: "Trash Folder A",
+        disabled: trashADisabled,
+        onClick: () => onRequestTrashFolder(fg, "A"),
+      });
+
+      const trashBBtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-danger ppd-btn-sm",
+        type: "button",
+        textContent: "Trash Folder B",
+        disabled: trashBDisabled,
+        onClick: () => onRequestTrashFolder(fg, "B"),
+      });
+
+      const actionButtons = [selectABtn, selectBBtn, trashABtn, trashBBtn];
       if (!protA && fg.folderA.path && fg.folderA.path !== "/") {
         actionButtons.push(
           createEl(doc, "button", {
@@ -7446,6 +7624,8 @@
       totalCachedFiles = 0,
       totalAllGroups = 0,
       protectedFolders = [],
+      quarantineFolderId = "",
+      quarantineFolderName = "_Duplicates_Review",
       selectedSet = new Set(),
       offendingGroupKeys = [],
       sortItemsFn = (items) => items,
@@ -7486,7 +7666,12 @@
 
       if (isFolderTab) {
         for (const fg of win.items) {
-          frag.appendChild(renderFolderCard(fg, protectedFolders, selectedSet));
+          frag.appendChild(
+            renderFolderCard(fg, protectedFolders, selectedSet, {
+              quarantineFolderId,
+              quarantineFolderName,
+            })
+          );
         }
       } else {
         const offendingSet = new Set(offendingGroupKeys || []);
@@ -7701,6 +7886,48 @@
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  /**
+   * Validates that a folder target is safe to trash as a whole folder.
+   * Rejects empty/missing parentId, root "/", quarantine folder (by ID or path),
+   * and any Protected Folder.
+   */
+  function validateTrashFolderTarget(
+    folder,
+    {
+      protectedFolders = [],
+      quarantineFolderId = "",
+      quarantineFolderName = DEFAULT_QUARANTINE_FOLDER_NAME,
+    } = {}
+  ) {
+    if (!folder || typeof folder !== "object") {
+      return { ok: false, reason: "Invalid folder target." };
+    }
+    const parentId = typeof folder.parentId === "string" ? folder.parentId.trim() : "";
+    if (!parentId) {
+      return { ok: false, reason: "Cannot trash folder without a valid PikPak folder ID." };
+    }
+    const normPath = normalizeFolderPath(folder.path);
+    if (!normPath || normPath === "/") {
+      return { ok: false, reason: "Cannot trash root folder '/'." };
+    }
+    const cleanQuarantineId =
+      typeof quarantineFolderId === "string" ? quarantineFolderId.trim() : "";
+    if (cleanQuarantineId && parentId === cleanQuarantineId) {
+      return { ok: false, reason: "Cannot trash the Quarantine folder." };
+    }
+    const quarantinePrefix = normalizeProtectedFolderPrefix(quarantineFolderName);
+    if (quarantinePrefix && isPathProtected(normPath, [quarantinePrefix])) {
+      return { ok: false, reason: `Cannot trash Quarantine folder "${normPath}".` };
+    }
+    if (isPathProtected(normPath, protectedFolders)) {
+      return {
+        ok: false,
+        reason: `Blocked: "${normPath}" is a Protected Folder. Remove it from Protected Folders first.`,
+      };
+    }
+    return { ok: true, reason: "", parentId, path: normPath };
   }
 
   /**
@@ -8040,6 +8267,8 @@
         totalCachedFiles: cachedFiles.length,
         totalAllGroups: detectionResult.stats.totalGroups,
         protectedFolders,
+        quarantineFolderId,
+        quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
         selectedSet: selection.selectedIds,
         offendingGroupKeys,
         sortItemsFn: (items) => sortDuplicateItems(items, filterState.sortBy),
@@ -8318,6 +8547,81 @@
           for (const id of trashedIds) selection.setSelected(id, false);
         }
         finalStatus = `Move to Trash failed after ${trashedIds.length} files: ${err && err.message ? err.message : String(err)}`;
+        ui.setStatus(finalStatus);
+      } finally {
+        activeActionController = null;
+        ui.setActionRunning(false);
+        await recomputeFromMemory(ui, { statusMessage: finalStatus });
+      }
+    }
+
+    async function executeTrashFolder(ui, folderGroup, side = "B") {
+      if (activeActionController) return;
+      const normSide = side === "A" ? "A" : "B";
+      const folder = normSide === "A" ? folderGroup && folderGroup.folderA : folderGroup && folderGroup.folderB;
+      const guard = validateTrashFolderTarget(folder, {
+        protectedFolders,
+        quarantineFolderId,
+        quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+      });
+      if (!guard.ok) {
+        ui.setStatus(guard.reason);
+        return;
+      }
+
+      activeActionController = createActionController();
+      ui.setActionRunning(true);
+      ui.hideAuthPause();
+      ui.setStatus(`Moving folder "${guard.path}" to PikPak Trash...`);
+
+      const onRetry = ({ attempt, maxRetries, delayMs, status }) => {
+        ui.setStatus(
+          `Folder trash rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+        );
+      };
+      const onAuthPause = ({ message }) => {
+        ui.showAuthPause(message);
+        ui.setStatus("Folder trash paused: waiting for refreshed PikPak session/captcha.");
+      };
+
+      let finalStatus = "";
+      try {
+        const res = await batchTrashFiles({
+          apiBase,
+          ids: [guard.parentId],
+          controller: activeActionController,
+          onRetry,
+          onAuthPause,
+        });
+        ui.hideAuthPause();
+
+        if (res.cancelled) {
+          finalStatus = `Trash folder "${guard.path}" cancelled.`;
+        } else if (res.trashedIds.includes(guard.parentId)) {
+          const folderPathLower = guard.path.toLowerCase();
+          const prefixLower = `${folderPathLower}/`;
+          const removedIds = [];
+          for (const f of cachedFiles) {
+            if (!f || !f.id) continue;
+            if (
+              f.parent_id === guard.parentId ||
+              normalizeFolderPath(f.path).toLowerCase().startsWith(prefixLower)
+            ) {
+              removedIds.push(f.id);
+            }
+          }
+          if (removedIds.length > 0) {
+            await cacheDb.removeFilesByIds(removedIds);
+            removeFilesInMemory(removedIds);
+            for (const id of removedIds) selection.setSelected(id, false);
+          }
+          finalStatus = `Moved folder "${guard.path}" to PikPak Trash (removed ${removedIds.length} cached file(s)).`;
+        } else {
+          finalStatus = `Folder "${guard.path}" was not trashed.`;
+        }
+        ui.setStatus(finalStatus);
+      } catch (err) {
+        finalStatus = `Trash folder "${guard.path}" failed: ${err && err.message ? err.message : String(err)}`;
         ui.setStatus(finalStatus);
       } finally {
         activeActionController = null;
@@ -8693,9 +8997,11 @@
           res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
         ui.setStatus(`Inverted selection (${res.totalSelected} selected${protNote}).`);
       },
-      onSelectFolderOverlap(folderGroup) {
+      onSelectFolderOverlap(folderGroup, target = "B") {
+        const side = target === "A" ? "A" : "B";
+        const targetFolder = side === "A" ? folderGroup.folderA : folderGroup.folderB;
         const res = selection.selectFolderOverlap(folderGroup, {
-          target: "B",
+          target: side,
           protectedFolders,
           allGroups: detectionResult.groups,
         });
@@ -8705,8 +9011,35 @@
         if (res.skippedLock > 0) notes.push(`${res.skippedLock} skipped by All-Copies Lock`);
         const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
         ui.setStatus(
-          `Selected ${res.selected} shared copy(ies) in ${folderGroup.folderB.path}${suffix}.`
+          `Selected ${res.selected} shared copy(ies) in ${targetFolder.path}${suffix}.`
         );
+      },
+      onRequestTrashFolder(folderGroup, side = "B") {
+        if (activeActionController) return;
+        const normSide = side === "A" ? "A" : "B";
+        const folder = normSide === "A" ? folderGroup && folderGroup.folderA : folderGroup && folderGroup.folderB;
+        const sharedFiles =
+          normSide === "A"
+            ? (folderGroup && folderGroup.sharedFilesA) || []
+            : (folderGroup && folderGroup.sharedFilesB) || [];
+
+        const guard = validateTrashFolderTarget(folder, {
+          protectedFolders,
+          quarantineFolderId,
+          quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+        });
+        if (!guard.ok) {
+          ui.setStatus(guard.reason);
+          return;
+        }
+
+        ui.openConfirmModal({
+          mode: "trash-folder",
+          folder,
+          sharedFiles,
+          side: normSide,
+          onConfirm: () => executeTrashFolder(ui, folderGroup, normSide),
+        });
       },
       async onAddProtectedFolder(rawPath) {
         const clean = normalizeProtectedFolderPrefix(rawPath);

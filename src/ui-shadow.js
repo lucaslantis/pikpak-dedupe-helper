@@ -4,7 +4,12 @@ import {
   sliceGroupWindow,
   DEFAULT_GROUP_PAGE_SIZE,
 } from "./dedupe-engine.js";
-import { isPathProtected, extractItemFolderPath } from "./dedupe-folders.js";
+import {
+  isPathProtected,
+  extractItemFolderPath,
+  normalizeFolderPath,
+  normalizeProtectedFolderPrefix,
+} from "./dedupe-folders.js";
 import { DHASH_PRESET_THRESHOLDS, DHASH_MAX_THRESHOLD } from "./dedupe-dhash.js";
 import { KEEP_ONE_RULES } from "./selection.js";
 
@@ -1005,6 +1010,7 @@ export function createShadowUI({
   onRestoreDismissedGroup = () => {},
   onRestoreAllDismissed = () => {},
   onSelectFolderOverlap = () => {},
+  onRequestTrashFolder = () => {},
   onPageChange = () => {},
 } = {}) {
   const host = doc.createElement("div");
@@ -1662,21 +1668,52 @@ export function createShadowUI({
   ]);
 
   function openConfirmModal({
-    title,
-    summary,
+    mode = "default",
+    folder = null,
+    sharedFiles = [],
+    side = "B",
+    title = "",
+    summary = "",
     extraNote = "",
-    proceedLabel = "Confirm",
+    proceedLabel = "",
     proceedClass = "ppd-btn ppd-btn-danger",
     lockBlocked = false,
     lockMessage = "",
     onConfirm = null,
   }) {
-    confirmTitle.textContent = title;
-    confirmSummary.textContent = summary;
-    confirmNote.textContent = extraNote || "";
-    confirmNote.classList.toggle("visible", Boolean(extraNote));
-    confirmProceedBtn.textContent = proceedLabel;
-    confirmProceedBtn.className = proceedClass;
+    let resolvedTitle = title;
+    let resolvedSummary = summary;
+    let resolvedNote = extraNote || "";
+    let resolvedProceedLabel = proceedLabel || "Confirm";
+    let resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
+
+    if (mode === "trash-folder" && folder) {
+      const sideLabel = side === "A" ? "Folder A" : "Folder B";
+      const totalFiles = Math.max(0, Number(folder.fileCount) || 0);
+      const sharedCount = Array.isArray(sharedFiles) ? sharedFiles.length : 0;
+      const uniqueFiles = Math.max(0, totalFiles - sharedCount);
+      const folderPath = folder.path || "/";
+      const totalSizeLabel = formatByteSize(folder.totalBytes || 0);
+
+      resolvedTitle = title || `Confirm Trash ${sideLabel}`;
+      resolvedSummary =
+        summary ||
+        `Move entire folder "${folderPath}" (${totalFiles} total file(s), ${sharedCount} shared file(s), ${totalSizeLabel}) to PikPak Trash. Any subfolders inside it will also move to PikPak Trash (recoverable from PikPak Trash).`;
+      resolvedNote =
+        extraNote ||
+        (uniqueFiles > 0
+          ? `WARNING: This folder has ${uniqueFiles} non-shared file(s) that will ALSO be moved to PikPak Trash!`
+          : `Note: Any subfolders inside "${folderPath}" will also move to PikPak Trash (recoverable from PikPak Trash).`);
+      resolvedProceedLabel = proceedLabel || `Trash ${sideLabel}`;
+      resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
+    }
+
+    confirmTitle.textContent = resolvedTitle;
+    confirmSummary.textContent = resolvedSummary;
+    confirmNote.textContent = resolvedNote;
+    confirmNote.classList.toggle("visible", Boolean(resolvedNote));
+    confirmProceedBtn.textContent = resolvedProceedLabel;
+    confirmProceedBtn.className = resolvedProceedClass;
     confirmProceedBtn.disabled = Boolean(lockBlocked);
     confirmLockAlert.textContent = lockMessage;
     confirmLockAlert.classList.toggle("visible", Boolean(lockBlocked && lockMessage));
@@ -2240,13 +2277,48 @@ export function createShadowUI({
     return createEl(doc, "div", { className: "ppd-pagination" }, [prevBtn, info, nextBtn]);
   }
 
-  function renderFolderCard(fg, protectedFolders, selectedSet) {
+  function isFolderTrashDisabled(folder, isProtectedFlag, quarantineFolderId, quarantinePrefix) {
+    if (!folder || typeof folder !== "object") return true;
+    if (isProtectedFlag) return true;
+    const pid = typeof folder.parentId === "string" ? folder.parentId.trim() : "";
+    if (!pid) return true;
+    const normPath = normalizeFolderPath(folder.path);
+    if (!normPath || normPath === "/") return true;
+    if (quarantineFolderId && pid === quarantineFolderId) return true;
+    if (quarantinePrefix && isPathProtected(normPath, [quarantinePrefix])) return true;
+    return false;
+  }
+
+  function renderFolderCard(
+    fg,
+    protectedFolders,
+    selectedSet,
+    { quarantineFolderId = "", quarantineFolderName = "_Duplicates_Review" } = {}
+  ) {
     const hasProtected = Array.isArray(protectedFolders) && protectedFolders.length > 0;
     const protA = hasProtected && isPathProtected(fg.folderA.path, protectedFolders);
     const protB = hasProtected && isPathProtected(fg.folderB.path, protectedFolders);
+    const quarantinePrefix = normalizeProtectedFolderPrefix(quarantineFolderName);
     const jaccardPct = Math.round((Number(fg.jaccard) || 0) * 100);
     const containmentPct = Math.round((Number(fg.containment) || 0) * 100);
+    const sharedA = fg.sharedFilesA || [];
     const sharedB = fg.sharedFilesB || [];
+
+    let selectedInA = 0;
+    for (let i = 0; i < sharedA.length; i += 1) {
+      if (selectedSet.has(sharedA[i].id)) selectedInA += 1;
+    }
+    let selectableInA = 0;
+    if (!hasProtected) {
+      selectableInA = sharedA.length;
+    } else if (protA) {
+      selectableInA = 0;
+    } else {
+      for (let i = 0; i < sharedA.length; i += 1) {
+        if (!isPathProtected(sharedA[i], protectedFolders)) selectableInA += 1;
+      }
+    }
+
     let selectedInB = 0;
     for (let i = 0; i < sharedB.length; i += 1) {
       if (selectedSet.has(sharedB[i].id)) selectedInB += 1;
@@ -2261,6 +2333,8 @@ export function createShadowUI({
         if (!isPathProtected(sharedB[i], protectedFolders)) selectableInB += 1;
       }
     }
+
+    const totalSelectedInPair = selectedInA + selectedInB;
 
     const headerLeft = createEl(doc, "div", { className: "ppd-group-title" }, [
       createEl(doc, "span", {
@@ -2283,7 +2357,7 @@ export function createShadowUI({
     const headerRight = createEl(doc, "div", { className: "ppd-group-header-right" }, [
       createEl(doc, "span", {
         className: "ppd-group-meta",
-        textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${selectedInB > 0 ? ` • ${selectedInB} selected` : ""}`,
+        textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${totalSelectedInPair > 0 ? ` • ${totalSelectedInPair} selected` : ""}`,
       }),
       dismissFolderBtn,
     ]);
@@ -2315,24 +2389,65 @@ export function createShadowUI({
       }),
     ]);
 
-    const sampleNames = (fg.sharedFilesB || [])
+    const sampleNames = sharedB
       .slice(0, 5)
       .map((f) => f.name)
       .join(", ");
-    const remaining = Math.max(0, (fg.sharedFilesB || []).length - 5);
+    const remaining = Math.max(0, sharedB.length - 5);
     const sampleText = sampleNames
       ? `Shared copies in Folder B: ${sampleNames}${remaining > 0 ? ` (+${remaining} more)` : ""}`
       : "";
 
+    const selectABtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-info ppd-btn-sm",
+      type: "button",
+      textContent: protA
+        ? "Folder A Protected"
+        : `Select shared copies in Folder A (${selectableInA})`,
+      disabled: protA || selectableInA === 0,
+      onClick: () => onSelectFolderOverlap(fg, "A"),
+    });
+
     const selectBBtn = createEl(doc, "button", {
       className: "ppd-btn ppd-btn-info ppd-btn-sm",
       type: "button",
-      textContent: protB || selectableInB === 0 ? "Folder B Protected" : `Select shared copies in Folder B (${selectableInB})`,
+      textContent: protB
+        ? "Folder B Protected"
+        : `Select shared copies in Folder B (${selectableInB})`,
       disabled: protB || selectableInB === 0,
-      onClick: () => onSelectFolderOverlap(fg),
+      onClick: () => onSelectFolderOverlap(fg, "B"),
     });
 
-    const actionButtons = [selectBBtn];
+    const trashADisabled = isFolderTrashDisabled(
+      fg.folderA,
+      protA,
+      quarantineFolderId,
+      quarantinePrefix
+    );
+    const trashBDisabled = isFolderTrashDisabled(
+      fg.folderB,
+      protB,
+      quarantineFolderId,
+      quarantinePrefix
+    );
+
+    const trashABtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger ppd-btn-sm",
+      type: "button",
+      textContent: "Trash Folder A",
+      disabled: trashADisabled,
+      onClick: () => onRequestTrashFolder(fg, "A"),
+    });
+
+    const trashBBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger ppd-btn-sm",
+      type: "button",
+      textContent: "Trash Folder B",
+      disabled: trashBDisabled,
+      onClick: () => onRequestTrashFolder(fg, "B"),
+    });
+
+    const actionButtons = [selectABtn, selectBBtn, trashABtn, trashBBtn];
     if (!protA && fg.folderA.path && fg.folderA.path !== "/") {
       actionButtons.push(
         createEl(doc, "button", {
@@ -2373,6 +2488,8 @@ export function createShadowUI({
     totalCachedFiles = 0,
     totalAllGroups = 0,
     protectedFolders = [],
+    quarantineFolderId = "",
+    quarantineFolderName = "_Duplicates_Review",
     selectedSet = new Set(),
     offendingGroupKeys = [],
     sortItemsFn = (items) => items,
@@ -2413,7 +2530,12 @@ export function createShadowUI({
 
     if (isFolderTab) {
       for (const fg of win.items) {
-        frag.appendChild(renderFolderCard(fg, protectedFolders, selectedSet));
+        frag.appendChild(
+          renderFolderCard(fg, protectedFolders, selectedSet, {
+            quarantineFolderId,
+            quarantineFolderName,
+          })
+        );
       }
     } else {
       const offendingSet = new Set(offendingGroupKeys || []);

@@ -31,6 +31,7 @@ import {
   selectFilesByFolder,
   invertGroupSelection,
   selectFolderOverlapCopies,
+  checkAllCopiesLock,
 } from "../src/selection.js";
 import {
   createMemoryCacheDb,
@@ -45,6 +46,7 @@ import {
 import {
   collectEmptyFolderCandidates,
   trashVerifiedEmptyFolders,
+  validateTrashFolderTarget,
 } from "../src/main.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1472,4 +1474,162 @@ test("Trash empty folders after Delete: live-verifies emptiness (files: [] trash
     /trashVerifiedEmptyFolders|findEmptyFolderIds|batchTrashFiles/,
     "Quarantine flow must never trash empty folders"
   );
+});
+
+test("Exact-backup-aware All-Copies Lock: fuzzy groups backed by unselected exact copies pass, unbacked fuzzy & all exact groups stay strictly blocked, and protected canonical is preferred", () => {
+  // 1. Folder A (protected/unselected) + Folder B (100% exact overlap) where B1 & B2 also share a Tier 3/4 fuzzy group
+  const files = [
+    { id: "a1", parent_id: "pa", path: "/KeepA/clip_alpha.mp4", name: "clip_alpha.mp4", size: 5000, hash: "h1", duration: 120 },
+    { id: "a2", parent_id: "pa", path: "/KeepA/clip_alpha_cut.mp4", name: "clip_alpha_cut.mp4", size: 5000, hash: "h2", duration: 120 },
+    { id: "b1", parent_id: "pb", path: "/DupB/clip_alpha.mp4", name: "clip_alpha.mp4", size: 5000, hash: "h1", duration: 120 },
+    { id: "b2", parent_id: "pb", path: "/DupB/clip_alpha_cut.mp4", name: "clip_alpha_cut.mp4", size: 5000, hash: "h2", duration: 120 },
+  ];
+
+  // When /KeepA is protected, detectDuplicateGroups must prefer /KeepA items as canonical reps for Tiers 2-4
+  const detProt = detectDuplicateGroups(files, {
+    preset: "balanced",
+    protectedFolders: ["/KeepA"],
+  });
+  assert.equal(detProt.byTier.exact.length, 2);
+  assert.equal(detProt.byTier.duration.length, 1);
+  assert.deepEqual(
+    detProt.byTier.duration[0].items.map((i) => i.id).sort(),
+    ["a1", "a2"],
+    "Expected protected /KeepA items to be chosen as canonical representatives for Tier 3"
+  );
+
+  // Even when a fuzzy group contains {b1, b2} directly (e.g., unprotected detection where b1/b2 won canonical or synthetic groups),
+  // selecting {b1, b2} while {a1, a2} remain unselected MUST NOT trigger false-positive lock!
+  const syntheticGroups = [
+    { key: "exact:h1", tier: "exact", items: [files[0], files[2]] },
+    { key: "exact:h2", tier: "exact", items: [files[1], files[3]] },
+    { key: "duration:b1_b2", tier: "duration", items: [files[2], files[3]] },
+    { key: "name:b1_b2", tier: "name", items: [files[2], files[3]] },
+  ];
+  const folderGroup = {
+    key: "folders:pa::pb",
+    tier: "folders",
+    folderA: { parentId: "pa", path: "/KeepA", fileCount: 2, totalBytes: 10000 },
+    folderB: { parentId: "pb", path: "/DupB", fileCount: 2, totalBytes: 10000 },
+    sharedFilesA: [files[0], files[1]],
+    sharedFilesB: [files[2], files[3]],
+  };
+
+  const selB = new Set();
+  const resB = selectFolderOverlapCopies(folderGroup, selB, {
+    target: "B",
+    protectedFolders: ["/KeepA"],
+    allGroups: syntheticGroups,
+  });
+  assert.equal(resB.selected, 2);
+  assert.equal(resB.skippedLock, 0);
+  assert.equal(resB.skippedProtected, 0);
+  assert.deepEqual(Array.from(selB).sort(), ["b1", "b2"]);
+  assert.equal(checkAllCopiesLock(syntheticGroups, selB).ok, true);
+
+  // 2. Fuzzy group WITHOUT exact backup MUST remain strictly blocked
+  const unbackedFuzzyGroups = [
+    { key: "exact:h1", tier: "exact", items: [files[0], files[2]] },
+    {
+      key: "duration:b1_unbacked",
+      tier: "duration",
+      items: [
+        files[2],
+        { id: "c_only", parent_id: "pc", path: "/Solo/c_only.mp4", name: "c_only.mp4", size: 5000, hash: "hc", duration: 120 },
+      ],
+    },
+  ];
+  const selUnbacked = new Set(["b1", "c_only"]);
+  const lockUnbacked = checkAllCopiesLock(unbackedFuzzyGroups, selUnbacked);
+  assert.equal(lockUnbacked.ok, false);
+  assert.deepEqual(lockUnbacked.offendingGroupKeys, ["duration:b1_unbacked"]);
+
+  // 3. Tier 1 exact group MUST ALWAYS remain strictly blocked even if another group exists
+  const selAllExact = new Set(["a1", "b1"]);
+  const lockExact = checkAllCopiesLock(syntheticGroups, selAllExact);
+  assert.equal(lockExact.ok, false);
+  assert.equal(lockExact.offendingGroupKeys.includes("exact:h1"), true);
+
+  // 4. selectFolderOverlapCopies works for both target: "A" and target: "B"
+  const selA = new Set();
+  const resA = selectFolderOverlapCopies(folderGroup, selA, {
+    target: "A",
+    protectedFolders: [],
+    allGroups: syntheticGroups,
+  });
+  assert.equal(resA.selected, 2);
+  assert.equal(resA.skippedLock, 0);
+  assert.deepEqual(Array.from(selA).sort(), ["a1", "a2"]);
+  assert.equal(checkAllCopiesLock(syntheticGroups, selA).ok, true);
+});
+
+test("validateTrashFolderTarget rejects protected folders, root '/', empty parentId, and quarantine folder", () => {
+  // Rejects empty / missing parentId
+  assert.equal(
+    validateTrashFolderTarget({ parentId: "", path: "/DupB" }).ok,
+    false
+  );
+  assert.equal(
+    validateTrashFolderTarget({ parentId: "   ", path: "/DupB" }).ok,
+    false
+  );
+  assert.equal(validateTrashFolderTarget(null).ok, false);
+
+  // Rejects root "/" and empty path
+  assert.equal(
+    validateTrashFolderTarget({ parentId: "root_id", path: "/" }).ok,
+    false
+  );
+  assert.equal(
+    validateTrashFolderTarget({ parentId: "root_id", path: "" }).ok,
+    false
+  );
+
+  // Rejects quarantine folder by ID and by path (including subfolder)
+  assert.equal(
+    validateTrashFolderTarget(
+      { parentId: "quar_id_123", path: "/CustomQuarantine" },
+      { quarantineFolderId: "quar_id_123" }
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateTrashFolderTarget(
+      { parentId: "p_q1", path: "/_Duplicates_Review" },
+      { quarantineFolderId: "" }
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateTrashFolderTarget(
+      { parentId: "p_q2", path: "/_Duplicates_Review/sub" },
+      { quarantineFolderId: "" }
+    ).ok,
+    false
+  );
+
+  // Rejects Protected Folders (segment-safe)
+  assert.equal(
+    validateTrashFolderTarget(
+      { parentId: "p_fav", path: "/Fav" },
+      { protectedFolders: ["/Fav"] }
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateTrashFolderTarget(
+      { parentId: "p_fav_sub", path: "/Fav/Sub" },
+      { protectedFolders: ["/Fav"] }
+    ).ok,
+    false
+  );
+
+  // Allows unprotected sibling /Favorites when only /Fav is protected
+  const validRes = validateTrashFolderTarget(
+    { parentId: "p_favorites", path: "/Favorites" },
+    { protectedFolders: ["/Fav"], quarantineFolderId: "quar_id_123" }
+  );
+  assert.equal(validRes.ok, true);
+  assert.equal(validRes.parentId, "p_favorites");
+  assert.equal(validRes.path, "/Favorites");
 });

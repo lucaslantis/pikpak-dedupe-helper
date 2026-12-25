@@ -682,9 +682,18 @@ export function detectDuplicateGroups(
       items
     );
     exactGroups.push(group);
-    // Keep only 1 canonical representative (group.items[0]) for Tiers 3 & 4
-    for (let i = 1; i < group.items.length; i += 1) {
-      collapsedCloneIds.add(group.items[i].id);
+    // Keep only 1 canonical representative for Tiers 2–4 (prefer protected copy if present)
+    let canonical = group.items[0];
+    if (Array.isArray(protectedFolders) && protectedFolders.length > 0) {
+      const protectedItem = group.items.find((it) => isPathProtected(it, protectedFolders));
+      if (protectedItem) {
+        canonical = protectedItem;
+      }
+    }
+    for (let i = 0; i < group.items.length; i += 1) {
+      if (group.items[i].id !== canonical.id) {
+        collapsedCloneIds.add(group.items[i].id);
+      }
     }
   }
 

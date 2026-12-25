@@ -223,6 +223,15 @@ export function selectFolderOverlapCopies(
 
   const hasProtected = Array.isArray(protectedFolders) && protectedFolders.length > 0;
 
+  // Pre-deselect any protected target items so exact-backup & unselected counts stay invariant during the loop
+  if (hasProtected) {
+    for (const item of targetFiles) {
+      if (item && item.id && isPathProtected(item, protectedFolders)) {
+        selectedSet.delete(item.id);
+      }
+    }
+  }
+
   // Build target ID set so we only index relevant groups from allGroups
   const targetIdSet = new Set();
   for (const item of targetFiles) {
@@ -250,10 +259,38 @@ export function selectFolderOverlapCopies(
     }
   }
 
-  // O(1) Guard 2: index only groups containing at least one target ID and precompute unselected counts
+  // Precompute which item IDs belong to an exact group with >= 1 unselected item.
+  // Since Guard 2 never lets any exact group drop from >= 1 to 0 unselected items,
+  // this set remains invariant throughout the selection loop below.
+  const exactBackedUpIds = new Set();
+  const groupList = Array.isArray(allGroups) ? allGroups : [];
+  for (let gi = 0; gi < groupList.length; gi += 1) {
+    const g = groupList[gi];
+    if (!g || g.tier !== "exact") continue;
+    const items = Array.isArray(g.items) ? g.items : [];
+    let hasUnselected = false;
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it && it.id && !selectedSet.has(it.id)) {
+        hasUnselected = true;
+        break;
+      }
+    }
+    if (!hasUnselected) continue;
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it && it.id) {
+        exactBackedUpIds.add(it.id);
+      }
+    }
+  }
+
+  // O(1) Guard 2: index only groups containing at least one target ID and precompute unselected counts.
+  // Exact groups are always strictly guarded; fuzzy groups are guarded only if >= 1 item lacks an unselected exact backup.
   const groupsByItemId = new Map();
   const unselectedCountByGroup = new Map();
-  for (const g of Array.isArray(allGroups) ? allGroups : []) {
+  for (let gi = 0; gi < groupList.length; gi += 1) {
+    const g = groupList[gi];
     const items = Array.isArray(g && g.items) ? g.items : [];
     let hasTarget = false;
     for (let i = 0; i < items.length; i += 1) {
@@ -265,14 +302,24 @@ export function selectFolderOverlapCopies(
     }
     if (!hasTarget) continue;
 
+    const isExact = g.tier === "exact";
     let unselectedCount = 0;
+    let hasUnbackedItem = isExact;
     for (let i = 0; i < items.length; i += 1) {
       const it = items[i];
       if (!it || !it.id) continue;
       if (!selectedSet.has(it.id)) {
         unselectedCount += 1;
       }
-      if (targetIdSet.has(it.id)) {
+      if (!hasUnbackedItem && !exactBackedUpIds.has(it.id)) {
+        hasUnbackedItem = true;
+      }
+    }
+    if (!isExact && !hasUnbackedItem) continue;
+
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it && it.id && targetIdSet.has(it.id)) {
         let list = groupsByItemId.get(it.id);
         if (!list) {
           list = [];
@@ -291,22 +338,6 @@ export function selectFolderOverlapCopies(
   for (const item of targetFiles) {
     if (!item || !item.id) continue;
     if (hasProtected && isPathProtected(item, protectedFolders)) {
-      if (selectedSet.delete(item.id)) {
-        const protGroups = groupsByItemId.get(item.id);
-        if (protGroups) {
-          for (let i = 0; i < protGroups.length; i += 1) {
-            const g = protGroups[i];
-            unselectedCountByGroup.set(g, (unselectedCountByGroup.get(g) || 0) + 1);
-          }
-        }
-        if (counterpartIdToHash.has(item.id)) {
-          const ch = counterpartIdToHash.get(item.id);
-          unselectedCounterpartCountByHash.set(
-            ch,
-            (unselectedCounterpartCountByHash.get(ch) || 0) + 1
-          );
-        }
-      }
       skippedProtected += 1;
       continue;
     }
@@ -371,18 +402,43 @@ export function deselectProtectedItems(files, selectedSet, protectedFolders = []
 
 /**
  * Hard All-Copies Deletion Lock:
- * Refuses any batchMove or batchTrash if EVERY file in any duplicate group is selected.
+ * - Tier 1 ("exact"): ALWAYS strictly blocked if EVERY file in the group is selected.
+ * - Fuzzy tiers ("visual"/"duration"/"name"): blocked if every file in the group is selected
+ *   AND at least one item in that group lacks an unselected Tier 1 ("exact") backup.
  */
 export function checkAllCopiesLock(groups, selectedSet) {
+  const groupList = Array.isArray(groups) ? groups : [];
+  const exactBackedUpIds = new Set();
+
+  for (const group of groupList) {
+    if (!group || group.tier !== "exact") continue;
+    const items = Array.isArray(group.items) ? group.items : [];
+    if (items.length === 0) continue;
+    let hasUnselected = false;
+    for (const item of items) {
+      if (item && item.id && !selectedSet.has(item.id)) {
+        hasUnselected = true;
+        break;
+      }
+    }
+    if (!hasUnselected) continue;
+    for (const item of items) {
+      if (item && item.id) {
+        exactBackedUpIds.add(item.id);
+      }
+    }
+  }
+
   const offendingGroupKeys = [];
   const selectedItemMap = new Map();
   const knownItemIds = new Set();
 
-  for (const group of Array.isArray(groups) ? groups : []) {
+  for (const group of groupList) {
     const items = Array.isArray(group.items) ? group.items : [];
     if (items.length === 0) continue;
 
     let selectedInGroup = 0;
+    let hasUnbackedItem = group.tier === "exact";
     for (const item of items) {
       knownItemIds.add(item.id);
       if (selectedSet.has(item.id)) {
@@ -391,9 +447,12 @@ export function checkAllCopiesLock(groups, selectedSet) {
           selectedItemMap.set(item.id, item);
         }
       }
+      if (!hasUnbackedItem && !exactBackedUpIds.has(item.id)) {
+        hasUnbackedItem = true;
+      }
     }
 
-    if (selectedInGroup === items.length) {
+    if (selectedInGroup === items.length && hasUnbackedItem) {
       offendingGroupKeys.push(group.key);
     }
   }
