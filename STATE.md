@@ -10,7 +10,7 @@
 - **Rollback**: `.backup-v1/` (v1 files preserved; root v1 parity untouched at 9/9).
 
 ## Current Focus
-- Shipped v2.1.0 persistent "Not a Duplicate" (Dismiss Group) and automated mock-DOM bundle boot test in `tests/milestone4.test.mjs`; ready for live PikPak smoke-testing.
+- Raised `.ppd-launcher` bottom offset (`84px` desktop, `72px` mobile) in `src/ui-shadow.js` to clear PikPak's bottom-right scroll-to-top button; ready for live PikPak smoke-testing.
 
 ## Dead Ends & Gotchas
 - M4 UI boot crash: relying only on `node --check` + pure unit tests missed dropped `ui-shadow.js` setters -> automated headless mock-DOM boot test in `tests/milestone4.test.mjs` now executes `dist/pikpak-dedupe-helper.user.js` directly.
@@ -22,7 +22,7 @@
 - PikPak captcha tokens rotate ~5 min; `readAuthHeaders` picks the freshest non-expired `captcha*` key and caps consecutive auth retries at 5.
 
 ## Recent Milestones
-- **v2.1.0 (2026-12-26)**: Added persistent Not a Duplicate (`computeGroupDismissKey`, IDB + JSON export/import, Dismissed panel + Restore) & mock-DOM boot test; 50/50 pass.
+- **v2.1.0 (2026-12-26)**: Persistent Not a Duplicate (IDB/JSON, Restore), mock-DOM boot test, & launcher offset (`84px`/`72px`); 266,261 B, 50/50 pass.
 - **v2.0.0 UI Hotfix (2026-12-26)**: Restored `setSelectionSummary` & `setLatestReceipt` in `src/ui-shadow.js`, rebuilt `dist/pikpak-dedupe-helper.user.js` (253,431 B), verified 48/48 tests.
 - **M4 / v2.0.0 (2026-12-26)**: Added `src/dedupe-folders.js` (Jaccard/containment + ancestor exclusion), Protected Folders Whitelist, 40-group pagination, deduped GB stats, mobile CSS; 48/48 pass.
 - **M3 (2026-12-25)**: Added `src/dedupe-dhash.js` (9x8 dHash, duration-windowed anchor clustering, `anonymous: true` GM loader), Quick Video Preview, and `tests/dhash.test.mjs`; 41/41 pass.

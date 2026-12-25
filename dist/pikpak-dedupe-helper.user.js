@@ -4792,7 +4792,7 @@
   .ppd-launcher {
     position: fixed;
     right: 20px;
-    bottom: 20px;
+    bottom: 84px;
     z-index: 2147483640;
     background: #1f6feb;
     color: #ffffff;
@@ -5607,7 +5607,7 @@
   @media (max-width: 720px) {
     .ppd-launcher {
       right: 12px;
-      bottom: 12px;
+      bottom: 72px;
       padding: 8px 13px;
       font-size: 12px;
     }
