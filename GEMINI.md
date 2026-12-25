@@ -1,7 +1,7 @@
 # PikPak Dedupe Helper — Architecture & Safety Rules
 
 ## Project Overview
-Tampermonkey userscript for PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`) evolving from v1 (`pikpak-dedupe-helper.user.js`) into the modular Smart Video Deduplicator (`dist/pikpak-dedupe-helper.user.js`).
+Tampermonkey userscript for PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`) evolving from v1 (`pikpak-dedupe-helper.user.js`) into the modular Smart Video Deduplicator (`dist/pikpak-dedupe-helper.user.js`). See [`USER_MANUAL.md`](USER_MANUAL.md) for the end-user guide.
 
 ## Module Layout
 - `scripts/build.mjs`: Zero-dependency Node bundler. Strips single-line and multi-line ESM `import`/`export` declarations from `src/` modules and emits `dist/pikpak-dedupe-helper.user.js` with Tampermonkey metadata.
