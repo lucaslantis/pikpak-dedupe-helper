@@ -1,0 +1,370 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  FOLDER_OVERLAP_THRESHOLDS,
+  normalizeFolderPath,
+  normalizeProtectedFolderPrefix,
+  normalizeProtectedFolders,
+  isPathProtected,
+  isAncestorOrDescendantFolder,
+  detectFolderDuplicates,
+} from "../src/dedupe-folders.js";
+import {
+  detectDuplicateGroups,
+  computeDeduplicatedRecoverableBytes,
+  sliceGroupWindow,
+  DEFAULT_GROUP_PAGE_SIZE,
+  filterFolderGroups,
+} from "../src/dedupe-engine.js";
+import {
+  chooseKeeperItem,
+  createSelectionManager,
+  applyKeepOneSelection,
+  selectFilesByFolder,
+  invertGroupSelection,
+  selectFolderOverlapCopies,
+} from "../src/selection.js";
+import { createMemoryCacheDb } from "../src/cache-db.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+test("Folder-level duplicate detection computes Jaccard & containment and honors Strict/Balanced/Loose thresholds", () => {
+  assert.deepEqual(FOLDER_OVERLAP_THRESHOLDS, { strict: 0.9, balanced: 0.75, loose: 0.6 });
+
+  const files = [
+    // Identical folders: /MoviesA and /MoviesB share 3/3 hashes (Jaccard=1.0, Containment=1.0)
+    { id: "a1", parent_id: "pa", path: "/MoviesA/m1.mp4", name: "m1.mp4", size: 1000, hash: "h1" },
+    { id: "a2", parent_id: "pa", path: "/MoviesA/m2.mp4", name: "m2.mp4", size: 2000, hash: "h2" },
+    { id: "a3", parent_id: "pa", path: "/MoviesA/m3.mp4", name: "m3.mp4", size: 3000, hash: "h3" },
+    { id: "b1", parent_id: "pb", path: "/MoviesB/m1.mp4", name: "m1.mp4", size: 1000, hash: "h1" },
+    { id: "b2", parent_id: "pb", path: "/MoviesB/m2.mp4", name: "m2.mp4", size: 2000, hash: "h2" },
+    { id: "b3", parent_id: "pb", path: "/MoviesB/m3.mp4", name: "m3.mp4", size: 3000, hash: "h3" },
+
+    // Subset folder: /Subset has 2/2 hashes inside /Superset (5 hashes) -> Jaccard=0.40, Containment=1.00
+    { id: "s1", parent_id: "psup", path: "/Superset/f1.mp4", name: "f1.mp4", size: 500, hash: "hs1" },
+    { id: "s2", parent_id: "psup", path: "/Superset/f2.mp4", name: "f2.mp4", size: 600, hash: "hs2" },
+    { id: "s3", parent_id: "psup", path: "/Superset/f3.mp4", name: "f3.mp4", size: 700, hash: "hs3" },
+    { id: "s4", parent_id: "psup", path: "/Superset/f4.mp4", name: "f4.mp4", size: 800, hash: "hs4" },
+    { id: "s5", parent_id: "psup", path: "/Superset/f5.mp4", name: "f5.mp4", size: 900, hash: "hs5" },
+    { id: "sub1", parent_id: "psub", path: "/Subset/f1.mp4", name: "f1.mp4", size: 500, hash: "hs1" },
+    { id: "sub2", parent_id: "psub", path: "/Subset/f2.mp4", name: "f2.mp4", size: 600, hash: "hs2" },
+
+    // Partial overlap folder: /PartA (3 hashes) vs /PartB (3 hashes) share 2 hashes -> Jaccard=0.50, Containment=0.667
+    // Should match ONLY on Loose (>= 0.60), NOT on Balanced (>= 0.75) or Strict (>= 0.90)
+    { id: "p1", parent_id: "ppa", path: "/PartA/x1.mp4", name: "x1.mp4", size: 100, hash: "hp1" },
+    { id: "p2", parent_id: "ppa", path: "/PartA/x2.mp4", name: "x2.mp4", size: 100, hash: "hp2" },
+    { id: "p3", parent_id: "ppa", path: "/PartA/x3.mp4", name: "x3.mp4", size: 100, hash: "hp3" },
+    { id: "q1", parent_id: "ppb", path: "/PartB/x1.mp4", name: "x1.mp4", size: 100, hash: "hp1" },
+    { id: "q2", parent_id: "ppb", path: "/PartB/x2.mp4", name: "x2.mp4", size: 100, hash: "hp2" },
+    { id: "q4", parent_id: "ppb", path: "/PartB/x4.mp4", name: "x4.mp4", size: 100, hash: "hp4" },
+  ];
+
+  const strictRes = detectFolderDuplicates(files, { preset: "strict" });
+  assert.equal(strictRes.length, 2);
+
+  const identicalCard = strictRes.find(
+    (g) => g.folderA.path === "/MoviesA" && g.folderB.path === "/MoviesB"
+  );
+  assert.ok(identicalCard, "Expected identical folder pair");
+  assert.equal(identicalCard.jaccard, 1);
+  assert.equal(identicalCard.containment, 1);
+  assert.equal(identicalCard.sharedHashCount, 3);
+  assert.equal(identicalCard.recoverableBytes, 6000);
+
+  const subsetCard = strictRes.find(
+    (g) => g.folderA.path === "/Superset" && g.folderB.path === "/Subset"
+  );
+  assert.ok(subsetCard, "Expected /Superset as Folder A and /Subset as Folder B");
+  assert.equal(subsetCard.containment, 1);
+  assert.equal(subsetCard.jaccard, 0.4);
+  assert.equal(subsetCard.recoverableBytes, 1100);
+
+  // Balanced (>= 0.75) still excludes 2/3 = 0.667 overlap
+  const balancedRes = detectFolderDuplicates(files, { preset: "balanced" });
+  assert.equal(balancedRes.length, 2);
+
+  // Loose (>= 0.60) includes /PartA <-> /PartB (containment 2/3 = 0.667)
+  const looseRes = detectFolderDuplicates(files, { preset: "loose" });
+  assert.equal(looseRes.length, 3);
+  const partialCard = looseRes.find((g) => g.folderA.path === "/PartA" && g.folderB.path === "/PartB");
+  assert.ok(partialCard);
+  assert.ok(Math.abs(partialCard.containment - 2 / 3) < 1e-6);
+  assert.equal(partialCard.jaccard, 0.5);
+
+  // Folder filter helper
+  assert.equal(filterFolderGroups(looseRes, { folderQuery: "subset" }).length, 1);
+  assert.equal(filterFolderGroups(looseRes, { minSizeBytes: 5000 }).length, 1);
+});
+
+test("Folder detection excludes ancestor-descendant pairs, quarantine folders, and folders with < 2 hashed files", () => {
+  assert.equal(isAncestorOrDescendantFolder("/Movies", "/Movies/2025"), true);
+  assert.equal(isAncestorOrDescendantFolder("/Movies/2025/Clips", "/Movies"), true);
+  assert.equal(isAncestorOrDescendantFolder("/", "/Sub"), true);
+  assert.equal(isAncestorOrDescendantFolder("/Fav", "/Favorites"), false);
+  assert.equal(isAncestorOrDescendantFolder("/Movies", "/Movies"), false);
+
+  const files = [
+    // Parent /Archive and its own subfolder /Archive/Backup share identical hashes -> MUST NOT flag
+    { id: "par1", parent_id: "p_arch", path: "/Archive/a.mp4", name: "a.mp4", size: 1000, hash: "ha1" },
+    { id: "par2", parent_id: "p_arch", path: "/Archive/b.mp4", name: "b.mp4", size: 1000, hash: "ha2" },
+    { id: "chi1", parent_id: "p_sub", path: "/Archive/Backup/a.mp4", name: "a.mp4", size: 1000, hash: "ha1" },
+    { id: "chi2", parent_id: "p_sub", path: "/Archive/Backup/b.mp4", name: "b.mp4", size: 1000, hash: "ha2" },
+
+    // Quarantined folder by path and by excludeParentIds -> MUST NOT flag
+    { id: "q1", parent_id: "pq1", path: "/_Duplicates_Review/a.mp4", name: "a.mp4", size: 1000, hash: "ha1" },
+    { id: "q2", parent_id: "pq1", path: "/_Duplicates_Review/b.mp4", name: "b.mp4", size: 1000, hash: "ha2" },
+    { id: "qe1", parent_id: "quar_id", path: "/CustomQ/a.mp4", name: "a.mp4", size: 1000, hash: "ha1" },
+    { id: "qe2", parent_id: "quar_id", path: "/CustomQ/b.mp4", name: "b.mp4", size: 1000, hash: "ha2" },
+
+    // Folder with only 1 non-empty hashed file (+ 1 empty hash file) -> MUST NOT flag (< 2 hashed files)
+    { id: "s1", parent_id: "p_tiny1", path: "/TinyA/only.mp4", name: "only.mp4", size: 1000, hash: "htiny" },
+    { id: "s2", parent_id: "p_tiny1", path: "/TinyA/nohash.mp4", name: "nohash.mp4", size: 1000, hash: "" },
+    { id: "s3", parent_id: "p_tiny2", path: "/TinyB/only.mp4", name: "only.mp4", size: 1000, hash: "htiny" },
+    { id: "s4", parent_id: "p_tiny2", path: "/TinyB/nohash.mp4", name: "nohash.mp4", size: 1000, hash: "   " },
+
+    // Trashed files -> MUST NOT flag
+    { id: "t1", parent_id: "p_tr", path: "/TrashedCopy/a.mp4", name: "a.mp4", size: 1000, hash: "ha1", trashed: true },
+    { id: "t2", parent_id: "p_tr", path: "/TrashedCopy/b.mp4", name: "b.mp4", size: 1000, hash: "ha2", trashed: true },
+  ];
+
+  const res = detectFolderDuplicates(files, {
+    preset: "loose",
+    excludeParentIds: ["quar_id"],
+  });
+  assert.equal(res.length, 0);
+});
+
+test("Path-segment-safe isPathProtected enforces /Fav vs /Favorites boundary, rejects root '/', and persists in cache DB", async () => {
+  assert.equal(normalizeFolderPath("Favorites/"), "/Favorites");
+  assert.equal(normalizeProtectedFolderPrefix("/"), "");
+  assert.equal(normalizeProtectedFolderPrefix("///"), "");
+  assert.equal(normalizeProtectedFolderPrefix("  "), "");
+  assert.equal(normalizeProtectedFolderPrefix("Fav/"), "/Fav");
+
+  assert.deepEqual(
+    normalizeProtectedFolders(["/", "  ", "/Fav/", "/fav", "Archive\\Keep/"]),
+    ["/Fav", "/Archive/Keep"]
+  );
+
+  // Segment-safe matching
+  assert.equal(isPathProtected("/Fav/clip.mp4", ["/Fav"]), true);
+  assert.equal(isPathProtected("/Fav/sub/a.mp4", ["/Fav"]), true);
+  assert.equal(isPathProtected("/Fav", ["/Fav"]), true);
+  assert.equal(isPathProtected("/fav/SUB/clip.mp4", ["/Fav"]), true);
+  assert.equal(isPathProtected("/Favorites/clip.mp4", ["/Fav"]), false);
+  assert.equal(isPathProtected("/My/Fav/clip.mp4", ["/Fav"]), false);
+
+  // Bare root "/" must NEVER protect anything
+  assert.equal(isPathProtected("/Movies/clip.mp4", ["/"]), false);
+  assert.equal(isPathProtected("/clip.mp4", ["/", ""]), false);
+
+  // Cache DB persistence round-trip
+  const db = createMemoryCacheDb();
+  const saved = await db.setProtectedFolders(["/", "/Favorites/", "/Archive/Keep", "/favorites"]);
+  assert.deepEqual(saved, ["/Favorites", "/Archive/Keep"]);
+  assert.deepEqual(await db.getProtectedFolders(), ["/Favorites", "/Archive/Keep"]);
+});
+
+test("Protected Folders hard guardrail enforced across Keep-1, Select by Folder, Invert Selection, and Folder Overlap", () => {
+  const protectedFolders = ["/Fav"];
+  const groups = [
+    {
+      key: "exact:g1",
+      tier: "exact",
+      items: [
+        // Larger unprotected copy vs smaller protected copy -> Keep-1 MUST keep protected copy!
+        { id: "big_unprot", path: "/Favorites/clip.mp4", name: "clip.mp4", size: 9000, hash: "h1", created_time: "2024-01-01T00:00:00Z" },
+        { id: "small_prot", path: "/Fav/clip.mp4", name: "clip.mp4", size: 5000, hash: "h1", created_time: "2026-01-01T00:00:00Z" },
+      ],
+    },
+    {
+      key: "exact:g2",
+      tier: "exact",
+      items: [
+        // Both copies protected -> Keep-1 must select NEITHER
+        { id: "p_a", path: "/Fav/a/vid.mp4", name: "vid.mp4", size: 2000, hash: "h2" },
+        { id: "p_b", path: "/Fav/b/vid.mp4", name: "vid.mp4", size: 2000, hash: "h2" },
+      ],
+    },
+  ];
+
+  // chooseKeeperItem ranks protected item ahead even under "largest" or "oldest"
+  assert.equal(chooseKeeperItem(groups[0].items, "largest", "", protectedFolders).id, "small_prot");
+  assert.equal(chooseKeeperItem(groups[0].items, "oldest", "", protectedFolders).id, "small_prot");
+
+  // 1. Keep-1 selects only /Favorites/clip.mp4 (not protected!) and never any /Fav/* file
+  const selSet = new Set();
+  const kRes = applyKeepOneSelection(groups, selSet, {
+    rule: "largest",
+    tiers: ["exact"],
+    protectedFolders,
+  });
+  assert.equal(kRes.groupsAffected, 1);
+  assert.equal(kRes.itemsSelected, 1);
+  assert.deepEqual(Array.from(selSet), ["big_unprot"]);
+
+  // 2. Select by Folder matching "fav" selects /Favorites/clip.mp4 but NEVER /Fav/*
+  selSet.clear();
+  const fRes = selectFilesByFolder(groups, selSet, "fav", { protectedFolders });
+  assert.equal(fRes.matched, 1);
+  assert.equal(fRes.skippedProtected, 3);
+  assert.deepEqual(Array.from(selSet), ["big_unprot"]);
+
+  // 3. Invert Selection deselects big_unprot and NEVER selects any /Fav/* file
+  const iRes = invertGroupSelection(groups, selSet, { protectedFolders });
+  assert.equal(iRes.totalSelected, 0);
+  assert.equal(iRes.skippedProtected, 3);
+
+  // 4. Folder Overlap selection respects both Protected Folders and All-Copies Lock
+  const folderFiles = [
+    { id: "fa1", parent_id: "pa", path: "/FolderA/v1.mp4", name: "v1.mp4", size: 1000, hash: "fh1" },
+    { id: "fa2", parent_id: "pa", path: "/FolderA/v2.mp4", name: "v2.mp4", size: 1000, hash: "fh2" },
+    { id: "fb1", parent_id: "pb", path: "/FolderB/v1.mp4", name: "v1.mp4", size: 1000, hash: "fh1" },
+    { id: "fb2", parent_id: "pb", path: "/FolderB/v2.mp4", name: "v2.mp4", size: 1000, hash: "fh2" },
+  ];
+  const det = detectDuplicateGroups(folderFiles, { preset: "balanced" });
+  assert.equal(det.folderGroups.length, 1);
+
+  const mgr = createSelectionManager();
+  // Pre-select fa1 in FolderA -> selecting shared copies in FolderB must skip fb1 due to All-Copies Lock!
+  mgr.setSelected("fa1", true);
+  const ovRes = selectFolderOverlapCopies(det.folderGroups[0], mgr.selectedIds, {
+    target: "B",
+    protectedFolders: [],
+    allGroups: det.groups,
+  });
+  assert.equal(ovRes.selected, 1);
+  assert.equal(ovRes.skippedLock, 1);
+  assert.equal(mgr.isSelected("fb1"), false);
+  assert.equal(mgr.isSelected("fb2"), true);
+  assert.equal(mgr.checkLock(det.groups).ok, true);
+
+  // When FolderB is protected -> 0 copies selected
+  const mgr2 = createSelectionManager();
+  const ovProt = mgr2.selectFolderOverlap(det.folderGroups[0], {
+    target: "B",
+    protectedFolders: ["/FolderB"],
+    allGroups: det.groups,
+  });
+  assert.equal(ovProt.selected, 0);
+  assert.equal(ovProt.skippedProtected, 2);
+});
+
+test("computeDeduplicatedRecoverableBytes never double-counts files appearing in multiple tiers", () => {
+  const files = [
+    // Exact pair (f1 & f2: 1000 bytes each) -> f2 recoverable (1000)
+    { id: "f1", parent_id: "p1", path: "/A/concert_1080p.mp4", name: "Sunset Concert 1080p.mp4", size: 1000, hash: "h_exact", duration: 300, dhash: "123456789abcdef0" },
+    { id: "f2", parent_id: "p2", path: "/B/concert_1080p.mp4", name: "Sunset Concert 1080p.mp4", size: 1000, hash: "h_exact", duration: 300, dhash: "123456789abcdef0" },
+    // Re-encode f3 (600 bytes) matches f1 across Visual (T2), Duration (T3), AND Name (T4)!
+    { id: "f3", parent_id: "p3", path: "/C/concert_720p.mp4", name: "Sunset Concert 720p.mp4", size: 600, hash: "h_reenc", duration: 301, dhash: "123456789abcdef0" },
+  ];
+
+  const res = detectDuplicateGroups(files, { preset: "balanced" });
+  assert.equal(res.byTier.exact.length, 1);
+  assert.equal(res.byTier.visual.length, 1);
+  assert.equal(res.byTier.duration.length, 1);
+  assert.equal(res.byTier.name.length, 1);
+
+  // Naive sum would be 1000 + 600 + 600 + 600 = 2800; deduplicated MUST be 1000 + 600 = 1600!
+  const naiveSum = res.groups.reduce((acc, g) => acc + g.recoverableBytes, 0);
+  assert.equal(naiveSum, 2800);
+  assert.equal(res.stats.recoverableBytes, 1600);
+  assert.equal(computeDeduplicatedRecoverableBytes(res.groups), 1600);
+
+  // If /C is protected, f3 is kept and f1 (1000) + f2 (1000) are recoverable -> Wait: in exact {f1,f2} f2 is recoverable (1000), in visual/dur/name {f3(prot), f1} f1 is recoverable (1000)
+  // If /B and /C are both protected: only f1 is unprotected (1000)
+  const protBytes = computeDeduplicatedRecoverableBytes(res.groups, {
+    protectedFolders: ["/B", "/C"],
+  });
+  assert.equal(protBytes, 1000);
+});
+
+test("sliceGroupWindow paginates 10,000+ groups cleanly with default pageSize 40 and boundary clamping", () => {
+  assert.equal(DEFAULT_GROUP_PAGE_SIZE, 40);
+
+  const manyGroups = Array.from({ length: 10050 }, (_, idx) => ({
+    key: `g:${idx}`,
+    tier: "exact",
+    items: [],
+  }));
+
+  const t0 = Date.now();
+  const p1 = sliceGroupWindow(manyGroups, { page: 1 });
+  const elapsed = Date.now() - t0;
+
+  assert.ok(elapsed < 100, `Expected sliceGroupWindow < 100ms, took ${elapsed}ms`);
+  assert.equal(p1.page, 1);
+  assert.equal(p1.pageSize, 40);
+  assert.equal(p1.totalItems, 10050);
+  assert.equal(p1.totalPages, 252);
+  assert.equal(p1.items.length, 40);
+  assert.equal(p1.startIndex, 0);
+  assert.equal(p1.endIndex, 40);
+  assert.equal(p1.hasPrev, false);
+  assert.equal(p1.hasNext, true);
+  assert.equal(p1.items[0].key, "g:0");
+  assert.equal(p1.items[39].key, "g:39");
+
+  // Last page (252) has 10 remaining items (10050 - 251*40 = 10)
+  const pLast = sliceGroupWindow(manyGroups, { page: 9999 });
+  assert.equal(pLast.page, 252);
+  assert.equal(pLast.items.length, 10);
+  assert.equal(pLast.startIndex, 10040);
+  assert.equal(pLast.endIndex, 10050);
+  assert.equal(pLast.hasPrev, true);
+  assert.equal(pLast.hasNext, false);
+
+  // Page <= 0 clamps to page 1
+  assert.equal(sliceGroupWindow(manyGroups, { page: -5 }).page, 1);
+
+  // Empty array
+  const emptyWin = sliceGroupWindow([], { page: 3 });
+  assert.equal(emptyWin.page, 1);
+  assert.equal(emptyWin.totalPages, 1);
+  assert.equal(emptyWin.items.length, 0);
+  assert.equal(emptyWin.hasPrev, false);
+  assert.equal(emptyWin.hasNext, false);
+});
+
+test("final v2.0.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
+  const distPath = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
+  assert.ok(fs.existsSync(distPath), "dist/pikpak-dedupe-helper.user.js must exist");
+  const distSrc = fs.readFileSync(distPath, "utf8");
+
+  assert.match(distSrc, /^\/\/ @version\s+2\.0\.0$/m);
+  assert.match(distSrc, /^\/\/ @grant\s+GM_xmlhttpRequest$/m);
+  assert.match(distSrc, /^\/\/ @connect\s+\*$/m);
+  assert.doesNotMatch(distSrc, /innerHTML/);
+  assert.doesNotMatch(distSrc, /batchDelete/);
+
+  // Verify Milestone 4 modules & responsive media query are bundled
+  assert.match(distSrc, /\/\/ === MODULE: src\/dedupe-folders\.js ===/);
+  assert.match(distSrc, /@media\s*\(max-width:\s*720px\)/);
+
+  // Inspect fetchThumbnailBlobViaGM block: strictly GET + blob + anonymous: true + zero auth headers
+  const gmFnMatch = /function fetchThumbnailBlobViaGM\([\s\S]*?(?=\n  function createOffscreenCanvas9x8)/m.exec(
+    distSrc
+  );
+  assert.ok(gmFnMatch, "Expected fetchThumbnailBlobViaGM in bundle");
+  const gmBlock = gmFnMatch[0];
+  assert.match(gmBlock, /method:\s*"GET"/);
+  assert.match(gmBlock, /responseType:\s*"blob"/);
+  assert.match(gmBlock, /anonymous:\s*true/);
+  assert.doesNotMatch(gmBlock, /Authorization|x-captcha-token|x-device-id|x-client-id|headers\s*:/);
+
+  // Zero hardcoded external URLs outside PikPak domains
+  const urls = distSrc.match(/https?:\/\/[^\s"'`)]+/g) || [];
+  assert.ok(urls.length > 0);
+  for (const u of urls) {
+    assert.match(
+      u,
+      /^https:\/\/(?:api-drive\.)?(?:mypikpak\.com|mypikpak\.net|pikpak\.me)(?:\/|$)/,
+      `Unexpected external URL in bundle: ${u}`
+    );
+  }
+});

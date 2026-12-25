@@ -1,0 +1,7928 @@
+// ==UserScript==
+// @name         PikPak Dedupe Helper
+// @namespace    local.pikpak.dedupe.helper
+// @version      2.0.0
+// @description  Smart Video Deduplicator v2.0.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap, Protected Folders Whitelist, Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
+// @match        https://mypikpak.com/*
+// @match        https://mypikpak.net/*
+// @match        https://pikpak.me/*
+// @grant        GM_xmlhttpRequest
+// @connect      *
+// @run-at       document-idle
+// ==/UserScript==
+
+(() => {
+  "use strict";
+
+  // === MODULE: src/api.js ===
+  const ALLOWED_API_HOSTS = new Map([
+    ["mypikpak.com", "https://api-drive.mypikpak.com"],
+    ["www.mypikpak.com", "https://api-drive.mypikpak.com"],
+    ["mypikpak.net", "https://api-drive.mypikpak.net"],
+    ["www.mypikpak.net", "https://api-drive.mypikpak.net"],
+    ["pikpak.me", "https://api-drive.pikpak.me"],
+    ["www.pikpak.me", "https://api-drive.pikpak.me"],
+  ]);
+
+  const ALLOWED_API_BASES = new Set(ALLOWED_API_HOSTS.values());
+
+  function resolveDefaultFetch() {
+    if (typeof window !== "undefined" && typeof window.fetch === "function") {
+      return window.fetch.bind(window);
+    }
+    if (typeof fetch === "function") {
+      return fetch.bind(globalThis);
+    }
+    return null;
+  }
+
+  function resolveDefaultStorage(storageKey) {
+    try {
+      if (typeof window !== "undefined" && window[storageKey]) {
+        return window[storageKey];
+      }
+    } catch {
+      // fall through to globalThis
+    }
+    try {
+      if (typeof globalThis !== "undefined" && globalThis[storageKey]) {
+        return globalThis[storageKey];
+      }
+    } catch {
+      // ignore inaccessible storage
+    }
+    return null;
+  }
+
+  const MIN_CONCURRENCY = 2;
+  const MAX_CONCURRENCY = 4;
+  const DEFAULT_CONCURRENCY = 3;
+  const DEFAULT_CRAWL_DELAY_MS = 200;
+  const DEFAULT_CRAWL_JITTER_MS = 120;
+  const DEFAULT_CRAWL_MAX_RETRIES = 4;
+  const DEFAULT_MAX_AUTH_RETRIES = 5;
+  const DEFAULT_CRAWL_BASE_BACKOFF_MS = 1000;
+  const DEFAULT_CRAWL_MAX_BACKOFF_MS = 30000;
+
+  const LIST_FILTERS_JSON = JSON.stringify({
+    phase: { eq: "PHASE_TYPE_COMPLETE" },
+    trashed: { eq: false },
+  });
+
+  function resolveApiBase(hostname) {
+    if (typeof hostname !== "string" || !hostname) return null;
+    return ALLOWED_API_HOSTS.get(hostname.trim().toLowerCase()) || null;
+  }
+
+  function clampConcurrency(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return DEFAULT_CONCURRENCY;
+    return Math.max(MIN_CONCURRENCY, Math.min(MAX_CONCURRENCY, Math.floor(num)));
+  }
+
+  function detectCurrentFolderId(locationLike) {
+    if (!locationLike) return "";
+    const pathname = typeof locationLike.pathname === "string" ? locationLike.pathname : "";
+    const search = typeof locationLike.search === "string" ? locationLike.search : "";
+    const hash = typeof locationLike.hash === "string" ? locationLike.hash : "";
+
+    const reserved = new Set([
+      "",
+      "drive",
+      "all",
+      "folder",
+      "folders",
+      "recent",
+      "trash",
+      "starred",
+      "offline",
+      "share",
+      "home",
+    ]);
+
+    const queryMatch = /[?&]parent_id=([^&#]+)/i.exec(search) || /[?&]parent_id=([^&#]+)/i.exec(hash);
+    if (queryMatch && queryMatch[1]) {
+      const decoded = decodeURIComponent(queryMatch[1]).trim();
+      if (decoded && !reserved.has(decoded.toLowerCase())) return decoded;
+    }
+
+    const pathMatch = /\/drive\/(?:all|folders?)\/([^/?#]+)/i.exec(pathname) ||
+      /\/drive\/(?:all|folders?)\/([^/?#]+)/i.exec(hash);
+    if (pathMatch && pathMatch[1]) {
+      const decoded = decodeURIComponent(pathMatch[1]).trim();
+      if (decoded && !reserved.has(decoded.toLowerCase())) return decoded;
+    }
+
+    return "";
+  }
+
+  function parseJsonSafe(raw) {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  function parseEpochMillis(value) {
+    if (value === null || value === undefined || value === "") return null;
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value > 0 && value < 1e12 ? value * 1000 : value;
+    }
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isFinite(num)) {
+          return num > 0 && num < 1e12 ? num * 1000 : num;
+        }
+      }
+      const parsedDate = Date.parse(trimmed);
+      return Number.isFinite(parsedDate) ? parsedDate : null;
+    }
+    return null;
+  }
+
+  function readAuthHeaders(primaryStorage, fallbackStorage) {
+    let authorization = "";
+    let deviceId = "";
+    let clientId = "";
+    const captchaCandidates = [];
+    let captchaOrder = 0;
+    const nowMs = Date.now();
+
+    const stores = [];
+    if (primaryStorage) stores.push(primaryStorage);
+    if (fallbackStorage && fallbackStorage !== primaryStorage) stores.push(fallbackStorage);
+
+    for (const store of stores) {
+      if (!store || typeof store.length !== "number" || typeof store.key !== "function") continue;
+      for (let i = 0; i < store.length; i += 1) {
+        const key = store.key(i);
+        if (!key) continue;
+        const lower = key.toLowerCase();
+        const raw = store.getItem(key);
+        if (!raw) continue;
+
+        if (!authorization && lower.startsWith("credentials")) {
+          const parsed = parseJsonSafe(raw);
+          if (parsed && typeof parsed.access_token === "string" && parsed.access_token.trim()) {
+            const tokenType =
+              typeof parsed.token_type === "string" && parsed.token_type.trim()
+                ? parsed.token_type.trim()
+                : "Bearer";
+            authorization = `${tokenType} ${parsed.access_token.trim()}`;
+          }
+        }
+
+        if (lower.startsWith("captcha_") || lower.startsWith("captcha")) {
+          const parsed = parseJsonSafe(raw);
+          let token = "";
+          let expiresAt = null;
+          let updatedAt = null;
+
+          if (parsed && typeof parsed === "object") {
+            if (typeof parsed.captcha_token === "string" && parsed.captcha_token.trim()) {
+              token = parsed.captcha_token.trim();
+            } else if (typeof parsed.token === "string" && parsed.token.trim()) {
+              token = parsed.token.trim();
+            }
+            expiresAt = parseEpochMillis(
+              parsed.expires_at ?? parsed.expire_at ?? parsed.expires ?? parsed.exp
+            );
+            updatedAt = parseEpochMillis(
+              parsed.updated_at ?? parsed.created_at ?? parsed.timestamp ?? parsed.ts ?? parsed.time
+            );
+            if (expiresAt === null && updatedAt !== null && Number.isFinite(Number(parsed.expires_in))) {
+              expiresAt = updatedAt + Number(parsed.expires_in) * 1000;
+            }
+          } else if (typeof parsed === "string" && parsed.trim()) {
+            token = parsed.trim();
+          } else if (!parsed && raw.trim()) {
+            token = raw.trim();
+          }
+
+          if (token) {
+            const expired = expiresAt !== null && expiresAt <= nowMs;
+            const freshnessTs = expiresAt !== null ? expiresAt : updatedAt !== null ? updatedAt : -1;
+            captchaCandidates.push({
+              token,
+              expired,
+              freshnessTs,
+              order: captchaOrder,
+            });
+            captchaOrder += 1;
+          }
+        }
+
+        if (
+          !deviceId &&
+          (lower === "deviceid" || lower === "x-device-id" || lower.startsWith("deviceid"))
+        ) {
+          const parsed = parseJsonSafe(raw);
+          if (typeof parsed === "string" && parsed.trim()) {
+            deviceId = parsed.trim();
+          } else if (parsed && typeof parsed.device_id === "string" && parsed.device_id.trim()) {
+            deviceId = parsed.device_id.trim();
+          } else if (!parsed && raw.trim()) {
+            deviceId = raw.trim();
+          }
+        }
+
+        if (
+          !clientId &&
+          (lower === "x-client-id" || lower === "client_id" || lower === "clientid")
+        ) {
+          const parsed = parseJsonSafe(raw);
+          if (typeof parsed === "string" && parsed.trim()) {
+            clientId = parsed.trim();
+          } else if (parsed && typeof parsed.client_id === "string" && parsed.client_id.trim()) {
+            clientId = parsed.client_id.trim();
+          } else if (!parsed && raw.trim()) {
+            clientId = raw.trim();
+          }
+        }
+      }
+    }
+
+    let captchaToken = "";
+    if (captchaCandidates.length > 0) {
+      captchaCandidates.sort((a, b) => {
+        if (a.expired !== b.expired) return a.expired ? 1 : -1;
+        const aHasTs = a.freshnessTs >= 0 ? 1 : 0;
+        const bHasTs = b.freshnessTs >= 0 ? 1 : 0;
+        if (aHasTs !== bHasTs) return bHasTs - aHasTs;
+        if (a.freshnessTs !== b.freshnessTs) return b.freshnessTs - a.freshnessTs;
+        return b.order - a.order;
+      });
+      captchaToken = captchaCandidates[0].token;
+    }
+
+    if (!authorization) {
+      const err = new Error(
+        "PikPak access token not found in localStorage (expected a 'credentials*' entry)."
+      );
+      err.status = 401;
+      err.isAuthError = true;
+      throw err;
+    }
+
+    const headers = {
+      Authorization: authorization,
+      "Content-Type": "application/json",
+    };
+    if (deviceId) headers["x-device-id"] = deviceId;
+    if (captchaToken) headers["x-captcha-token"] = captchaToken;
+    if (clientId) headers["x-client-id"] = clientId;
+    return headers;
+  }
+
+  function buildListFilesUrl(apiBase, parentId = "", pageToken = "") {
+    const params = new URLSearchParams();
+    params.set("parent_id", parentId || "");
+    params.set("limit", "100");
+    params.set("thumbnail_size", "SIZE_MEDIUM");
+    params.set("filters", LIST_FILTERS_JSON);
+    if (pageToken) {
+      params.set("page_token", pageToken);
+    }
+    return `${apiBase}/drive/v1/files?${params.toString()}`;
+  }
+
+  function isAuthOrCaptchaError(status, payload) {
+    if (status === 401) return true;
+    if (!payload || typeof payload !== "object") return false;
+
+    const code = Number(payload.error_code ?? payload.code);
+    if (code === 9 || code === 16 || code === 401) return true;
+
+    const text = `${payload.error || ""} ${payload.error_description || ""} ${payload.message || ""}`.toLowerCase();
+    return (
+      text.includes("captcha") ||
+      text.includes("verification_required") ||
+      text.includes("unauthenticated") ||
+      text.includes("invalid_token") ||
+      text.includes("token_expired")
+    );
+  }
+
+  function readApiHeader(headers, name) {
+    if (!headers) return null;
+    if (typeof headers.get === "function") return headers.get(name);
+    const lower = name.toLowerCase();
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === lower) return headers[key];
+    }
+    return null;
+  }
+
+  function computeCrawlBackoffMs(
+    attempt,
+    retryAfterHeader = null,
+    baseMs = DEFAULT_CRAWL_BASE_BACKOFF_MS,
+    maxMs = DEFAULT_CRAWL_MAX_BACKOFF_MS
+  ) {
+    if (retryAfterHeader !== null && retryAfterHeader !== undefined && retryAfterHeader !== "") {
+      const seconds = Number(retryAfterHeader);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        return Math.min(Math.round(seconds * 1000), maxMs);
+      }
+    }
+    return Math.min(Math.round(baseMs * Math.pow(2, attempt)), maxMs);
+  }
+
+  function extractExtension(name, explicitExt) {
+    if (typeof explicitExt === "string" && explicitExt.trim()) {
+      return explicitExt.trim().replace(/^\./, "").toLowerCase();
+    }
+    if (typeof name !== "string") return "";
+    const dot = name.lastIndexOf(".");
+    if (dot > 0 && dot < name.length - 1) {
+      return name.slice(dot + 1).toLowerCase();
+    }
+    return "";
+  }
+
+  function toFiniteNumberOrNull(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  function resolveRawDurationSeconds(raw, videoMeta, params) {
+    if (raw.duration !== undefined && raw.duration !== null && raw.duration !== "") {
+      return toFiniteNumberOrNull(raw.duration);
+    }
+    if (videoMeta.duration !== undefined && videoMeta.duration !== null && videoMeta.duration !== "") {
+      return toFiniteNumberOrNull(videoMeta.duration);
+    }
+    if (
+      videoMeta.duration_millis !== undefined &&
+      videoMeta.duration_millis !== null &&
+      videoMeta.duration_millis !== ""
+    ) {
+      const ms = toFiniteNumberOrNull(videoMeta.duration_millis);
+      return ms !== null ? ms / 1000 : null;
+    }
+    if (params.duration !== undefined && params.duration !== null && params.duration !== "") {
+      return toFiniteNumberOrNull(params.duration);
+    }
+    if (
+      params.duration_millis !== undefined &&
+      params.duration_millis !== null &&
+      params.duration_millis !== ""
+    ) {
+      const ms = toFiniteNumberOrNull(params.duration_millis);
+      return ms !== null ? ms / 1000 : null;
+    }
+    return null;
+  }
+
+  function normalizeFileRecord(raw, parentPath = "") {
+    const name = typeof raw.name === "string" ? raw.name : "";
+    const cleanParent = parentPath ? parentPath.replace(/\/+$/, "") : "";
+    const fullPath = cleanParent ? `${cleanParent}/${name}` : `/${name}`;
+
+    const firstMediaVideo =
+      Array.isArray(raw.medias) && raw.medias[0] && raw.medias[0].video
+        ? raw.medias[0].video
+        : null;
+    const videoMeta = raw.video_media_metadata || firstMediaVideo || {};
+    const params = raw.params && typeof raw.params === "object" ? raw.params : {};
+
+    const sizeNum = Number(raw.size);
+    const safeSize = Number.isFinite(sizeNum) && sizeNum >= 0 ? Math.floor(sizeNum) : 0;
+
+    return {
+      id: String(raw.id || ""),
+      parent_id: typeof raw.parent_id === "string" ? raw.parent_id : "",
+      path: typeof raw.path === "string" && raw.path ? raw.path : fullPath,
+      name,
+      size: safeSize,
+      hash: typeof raw.hash === "string" ? raw.hash.trim().toLowerCase() : "",
+      mime_type: typeof raw.mime_type === "string" ? raw.mime_type : "",
+      file_extension: extractExtension(name, raw.file_extension),
+      created_time: typeof raw.created_time === "string" ? raw.created_time : "",
+      modified_time: typeof raw.modified_time === "string" ? raw.modified_time : "",
+      duration: resolveRawDurationSeconds(raw, videoMeta, params),
+      width: toFiniteNumberOrNull(raw.width ?? videoMeta.width ?? params.width),
+      height: toFiniteNumberOrNull(raw.height ?? videoMeta.height ?? params.height),
+      thumbnail_link: typeof raw.thumbnail_link === "string" ? raw.thumbnail_link : "",
+      dhash: typeof raw.dhash === "string" ? raw.dhash : null,
+    };
+  }
+
+  function makeCrawlAbortError() {
+    const err = new Error("Scan cancelled");
+    err.name = "AbortError";
+    return err;
+  }
+
+  function defaultCrawlSleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        reject(makeCrawlAbortError());
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(makeCrawlAbortError());
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  function createCrawler(options = {}) {
+    const {
+      apiBase,
+      fetchFn = resolveDefaultFetch(),
+      getLocalStorage = () => resolveDefaultStorage("localStorage"),
+      getSessionStorage = () => resolveDefaultStorage("sessionStorage"),
+      concurrency = DEFAULT_CONCURRENCY,
+      delayMs = DEFAULT_CRAWL_DELAY_MS,
+      jitterMs = DEFAULT_CRAWL_JITTER_MS,
+      maxRetries = DEFAULT_CRAWL_MAX_RETRIES,
+      maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES,
+      baseBackoffMs = DEFAULT_CRAWL_BASE_BACKOFF_MS,
+      maxBackoffMs = DEFAULT_CRAWL_MAX_BACKOFF_MS,
+      sleepFn = defaultCrawlSleep,
+      randomFn = Math.random,
+      onProgress = null,
+      onFilesBatch = null,
+      onRetry = null,
+      onAuthPause = null,
+    } = options;
+
+    if (!apiBase) {
+      throw new Error("createCrawler requires a valid PikPak apiBase");
+    }
+    if (typeof fetchFn !== "function") {
+      throw new Error("createCrawler requires a fetch implementation");
+    }
+
+    const workerLimit = clampConcurrency(concurrency);
+    let state = "idle"; // idle | running | paused | paused-auth | cancelled | completed | error
+    let abortController = new AbortController();
+    let pauseResolvers = [];
+
+    function notifyWaiters() {
+      const list = pauseResolvers;
+      pauseResolvers = [];
+      for (const resolve of list) resolve();
+    }
+
+    function pause() {
+      if (state === "running") {
+        state = "paused";
+      }
+    }
+
+    function resume() {
+      if (state === "paused" || state === "paused-auth") {
+        state = "running";
+        notifyWaiters();
+      }
+    }
+
+    function cancel() {
+      state = "cancelled";
+      abortController.abort();
+      notifyWaiters();
+    }
+
+    function getState() {
+      return state;
+    }
+
+    async function waitWhilePaused() {
+      while (state === "paused" || state === "paused-auth") {
+        if (abortController.signal.aborted) throw makeCrawlAbortError();
+        await new Promise((resolve) => {
+          pauseResolvers.push(resolve);
+        });
+      }
+      if (state === "cancelled" || abortController.signal.aborted) {
+        throw makeCrawlAbortError();
+      }
+    }
+
+    async function requestPageWithRecovery(folderId, pageToken) {
+      let attempt = 0;
+      let authRetries = 0;
+
+      while (true) {
+        await waitWhilePaused();
+
+        let headers;
+        try {
+          headers = readAuthHeaders(getLocalStorage(), getSessionStorage());
+        } catch (authErr) {
+          authRetries += 1;
+          if (authRetries > maxAuthRetries) {
+            const capErr = new Error(
+              `PikPak authentication failed after ${maxAuthRetries} retries (${authErr.message}). Reload PikPak and sign in again.`
+            );
+            capErr.status = 401;
+            capErr.isAuthError = true;
+            throw capErr;
+          }
+          state = "paused-auth";
+          if (typeof onAuthPause === "function") {
+            onAuthPause({
+              reason: "missing-token",
+              status: 401,
+              folderId,
+              message: authErr.message,
+            });
+          }
+          await waitWhilePaused();
+          continue;
+        }
+
+        const url = buildListFilesUrl(apiBase, folderId, pageToken);
+        let response;
+        try {
+          response = await fetchFn(url, {
+            method: "GET",
+            headers,
+            signal: abortController.signal,
+          });
+        } catch (err) {
+          if (err && err.name === "AbortError") throw err;
+          if (attempt < maxRetries) {
+            const waitMs = computeCrawlBackoffMs(attempt, null, baseBackoffMs, maxBackoffMs);
+            if (typeof onRetry === "function") {
+              onRetry({ attempt: attempt + 1, maxRetries, delayMs: waitMs, status: 0, folderId });
+            }
+            await sleepFn(waitMs, abortController.signal);
+            attempt += 1;
+            continue;
+          }
+          throw err;
+        }
+
+        const status = typeof response.status === "number" ? response.status : 0;
+
+        if (status === 429 || (status >= 500 && status < 600)) {
+          if (attempt >= maxRetries) {
+            const err = new Error(`PikPak API HTTP ${status} after ${maxRetries} retries`);
+            err.status = status;
+            throw err;
+          }
+          const retryAfter = readApiHeader(response.headers, "Retry-After");
+          const waitMs = computeCrawlBackoffMs(attempt, retryAfter, baseBackoffMs, maxBackoffMs);
+          if (typeof onRetry === "function") {
+            onRetry({ attempt: attempt + 1, maxRetries, delayMs: waitMs, status, folderId });
+          }
+          await sleepFn(waitMs, abortController.signal);
+          attempt += 1;
+          continue;
+        }
+
+        let payload = null;
+        if (typeof response.json === "function") {
+          try {
+            payload = await response.json();
+          } catch {
+            payload = null;
+          }
+        }
+
+        if (isAuthOrCaptchaError(status, payload)) {
+          authRetries += 1;
+          if (authRetries > maxAuthRetries) {
+            const capErr = new Error(
+              `PikPak authentication/captcha failed after ${maxAuthRetries} manual retries (HTTP ${status}). Reload PikPak and sign in again.`
+            );
+            capErr.status = status || 401;
+            capErr.isAuthError = true;
+            throw capErr;
+          }
+          state = "paused-auth";
+          if (typeof onAuthPause === "function") {
+            onAuthPause({
+              reason: status === 401 ? "http-401" : "captcha",
+              status,
+              folderId,
+              message:
+                (payload && (payload.error_description || payload.error || payload.message)) ||
+                `Authentication or captcha challenge (HTTP ${status})`,
+            });
+          }
+          await waitWhilePaused();
+          continue;
+        }
+
+        if (response.ok === false) {
+          const err = new Error(
+            `PikPak list API failed with HTTP ${status}${
+              payload && payload.error ? ` (${payload.error})` : ""
+            }`
+          );
+          err.status = status;
+          throw err;
+        }
+
+        return payload || { files: [], next_page_token: "" };
+      }
+    }
+
+    async function scan({ scope = "full", rootParentId = "", rootPath = "" } = {}) {
+      abortController = new AbortController();
+      state = "running";
+
+      const startParentId = scope === "full" ? "" : String(rootParentId || "").trim();
+      const queue = [{ id: startParentId, path: rootPath || "" }];
+      const visitedFolders = new Set([startParentId]);
+      const allFiles = [];
+
+      let foldersScanned = 0;
+      let activeWorkers = 0;
+      let firstFatalError = null;
+      const idleWaiters = [];
+
+      const emitProgress = () => {
+        if (typeof onProgress === "function") {
+          onProgress({
+            state,
+            foldersScanned,
+            foldersQueued: queue.length,
+            activeWorkers,
+            filesFound: allFiles.length,
+          });
+        }
+      };
+
+      const wakeIdleWorkers = () => {
+        while (idleWaiters.length > 0) {
+          const fn = idleWaiters.shift();
+          fn();
+        }
+      };
+
+      async function processFolder(folder) {
+        let pageToken = "";
+        while (true) {
+          await waitWhilePaused();
+          const data = await requestPageWithRecovery(folder.id, pageToken);
+          const items = Array.isArray(data.files) ? data.files : [];
+          const batchFiles = [];
+
+          for (const item of items) {
+            if (!item || typeof item !== "object" || !item.id) continue;
+            if (item.trashed === true) continue;
+
+            if (item.kind === "drive#folder") {
+              if (!visitedFolders.has(item.id)) {
+                visitedFolders.add(item.id);
+                const subPath = folder.path ? `${folder.path}/${item.name}` : `/${item.name}`;
+                queue.push({ id: item.id, path: subPath });
+                wakeIdleWorkers();
+              }
+            } else {
+              const normalized = normalizeFileRecord(item, folder.path);
+              allFiles.push(normalized);
+              batchFiles.push(normalized);
+            }
+          }
+
+          if (batchFiles.length > 0 && typeof onFilesBatch === "function") {
+            await onFilesBatch(batchFiles);
+          }
+
+          pageToken = typeof data.next_page_token === "string" ? data.next_page_token : "";
+          emitProgress();
+
+          if (!pageToken) break;
+
+          const waitMs = delayMs + Math.floor(randomFn() * Math.max(0, jitterMs));
+          if (waitMs > 0) {
+            await sleepFn(waitMs, abortController.signal);
+          }
+        }
+      }
+
+      async function workerLoop() {
+        while (true) {
+          if (firstFatalError || state === "cancelled" || abortController.signal.aborted) {
+            return;
+          }
+          await waitWhilePaused();
+
+          if (queue.length === 0) {
+            if (activeWorkers === 0) return;
+            await new Promise((resolve) => {
+              idleWaiters.push(resolve);
+            });
+            continue;
+          }
+
+          const folder = queue.shift();
+          activeWorkers += 1;
+          emitProgress();
+
+          try {
+            await processFolder(folder);
+            foldersScanned += 1;
+          } catch (err) {
+            if (err && err.name === "AbortError") {
+              state = "cancelled";
+            } else if (!firstFatalError) {
+              firstFatalError = err;
+              state = "error";
+              abortController.abort();
+            }
+            wakeIdleWorkers();
+            return;
+          } finally {
+            activeWorkers -= 1;
+            emitProgress();
+            if (queue.length === 0 && activeWorkers === 0) {
+              wakeIdleWorkers();
+            }
+          }
+
+          const waitMs = delayMs + Math.floor(randomFn() * Math.max(0, jitterMs));
+          if (waitMs > 0 && queue.length > 0 && !firstFatalError && state !== "cancelled") {
+            try {
+              await sleepFn(waitMs, abortController.signal);
+            } catch (err) {
+              if (err && err.name === "AbortError") {
+                state = "cancelled";
+                wakeIdleWorkers();
+                return;
+              }
+            }
+          }
+        }
+      }
+
+      const workers = Array.from({ length: workerLimit }, () => workerLoop());
+      await Promise.all(workers);
+
+      if (firstFatalError) {
+        throw firstFatalError;
+      }
+
+      if (state !== "cancelled") {
+        state = "completed";
+      }
+      emitProgress();
+
+      return {
+        files: allFiles,
+        foldersScanned,
+        cancelled: state === "cancelled",
+        scope,
+        rootParentId: startParentId,
+      };
+    }
+
+    return {
+      scan,
+      pause,
+      resume,
+      cancel,
+      getState,
+      concurrency: workerLimit,
+    };
+  }
+
+  const DEFAULT_BATCH_CHUNK_SIZE = 50;
+  const DEFAULT_QUARANTINE_FOLDER_NAME = "_Duplicates_Review";
+
+  function chunkIdList(ids, chunkSize = DEFAULT_BATCH_CHUNK_SIZE) {
+    const safeSize = Math.max(1, Math.floor(Number(chunkSize) || DEFAULT_BATCH_CHUNK_SIZE));
+    const unique = [];
+    const seen = new Set();
+    for (const raw of Array.isArray(ids) ? ids : []) {
+      const id = typeof raw === "string" ? raw.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      unique.push(id);
+    }
+    const chunks = [];
+    for (let i = 0; i < unique.length; i += safeSize) {
+      chunks.push(unique.slice(i, i + safeSize));
+    }
+    return chunks;
+  }
+
+  function createActionController() {
+    const abortController = new AbortController();
+    let state = "running"; // running | paused-auth | cancelled
+    let waiters = [];
+
+    function flushWaiters() {
+      const list = waiters;
+      waiters = [];
+      for (const fn of list) fn();
+    }
+
+    return {
+      signal: abortController.signal,
+      getState() {
+        return state;
+      },
+      pauseForAuth() {
+        if (state !== "cancelled") state = "paused-auth";
+      },
+      resume() {
+        if (state === "paused-auth") {
+          state = "running";
+          flushWaiters();
+        }
+      },
+      cancel() {
+        state = "cancelled";
+        abortController.abort();
+        flushWaiters();
+      },
+      async waitWhilePaused() {
+        while (state === "paused-auth") {
+          if (abortController.signal.aborted) throw makeCrawlAbortError();
+          await new Promise((resolve) => {
+            waiters.push(resolve);
+          });
+        }
+        if (state === "cancelled" || abortController.signal.aborted) {
+          throw makeCrawlAbortError();
+        }
+      },
+    };
+  }
+
+  async function requestPikPakJsonWithRecovery({
+    apiBase,
+    url,
+    method = "GET",
+    body = null,
+    fetchFn = resolveDefaultFetch(),
+    getLocalStorage = () => resolveDefaultStorage("localStorage"),
+    getSessionStorage = () => resolveDefaultStorage("sessionStorage"),
+    maxRetries = DEFAULT_CRAWL_MAX_RETRIES,
+    maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES,
+    baseBackoffMs = DEFAULT_CRAWL_BASE_BACKOFF_MS,
+    maxBackoffMs = DEFAULT_CRAWL_MAX_BACKOFF_MS,
+    sleepFn = defaultCrawlSleep,
+    controller = null,
+    onRetry = null,
+    onAuthPause = null,
+  } = {}) {
+    if (!apiBase) throw new Error("PikPak API call requires a valid apiBase");
+    if (typeof fetchFn !== "function") throw new Error("PikPak API call requires fetchFn");
+
+    const activeController = controller || createActionController();
+    let attempt = 0;
+    let authRetries = 0;
+
+    while (true) {
+      await activeController.waitWhilePaused();
+
+      let headers;
+      try {
+        headers = readAuthHeaders(getLocalStorage(), getSessionStorage());
+      } catch (authErr) {
+        authRetries += 1;
+        if (authRetries > maxAuthRetries) {
+          const capErr = new Error(
+            `PikPak authentication failed after ${maxAuthRetries} retries (${authErr.message}). Reload PikPak and sign in again.`
+          );
+          capErr.status = 401;
+          capErr.isAuthError = true;
+          throw capErr;
+        }
+        activeController.pauseForAuth();
+        if (typeof onAuthPause === "function") {
+          onAuthPause({
+            reason: "missing-token",
+            status: 401,
+            message: authErr.message,
+          });
+        }
+        await activeController.waitWhilePaused();
+        continue;
+      }
+
+      let response;
+      try {
+        const init = {
+          method,
+          headers,
+          signal: activeController.signal,
+        };
+        if (body !== null && body !== undefined) {
+          init.body = JSON.stringify(body);
+        }
+        response = await fetchFn(url, init);
+      } catch (err) {
+        if (err && err.name === "AbortError") throw err;
+        if (attempt < maxRetries) {
+          const waitMs = computeCrawlBackoffMs(attempt, null, baseBackoffMs, maxBackoffMs);
+          if (typeof onRetry === "function") {
+            onRetry({ attempt: attempt + 1, maxRetries, delayMs: waitMs, status: 0 });
+          }
+          await sleepFn(waitMs, activeController.signal);
+          attempt += 1;
+          continue;
+        }
+        throw err;
+      }
+
+      const status = typeof response.status === "number" ? response.status : 0;
+
+      if (status === 429 || (status >= 500 && status < 600)) {
+        if (attempt >= maxRetries) {
+          const err = new Error(`PikPak API HTTP ${status} after ${maxRetries} retries`);
+          err.status = status;
+          throw err;
+        }
+        const retryAfter = readApiHeader(response.headers, "Retry-After");
+        const waitMs = computeCrawlBackoffMs(attempt, retryAfter, baseBackoffMs, maxBackoffMs);
+        if (typeof onRetry === "function") {
+          onRetry({ attempt: attempt + 1, maxRetries, delayMs: waitMs, status });
+        }
+        await sleepFn(waitMs, activeController.signal);
+        attempt += 1;
+        continue;
+      }
+
+      let payload = null;
+      if (typeof response.json === "function") {
+        try {
+          payload = await response.json();
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (isAuthOrCaptchaError(status, payload)) {
+        authRetries += 1;
+        if (authRetries > maxAuthRetries) {
+          const capErr = new Error(
+            `PikPak authentication/captcha failed after ${maxAuthRetries} manual retries (HTTP ${status}). Reload PikPak and sign in again.`
+          );
+          capErr.status = status || 401;
+          capErr.isAuthError = true;
+          throw capErr;
+        }
+        activeController.pauseForAuth();
+        if (typeof onAuthPause === "function") {
+          onAuthPause({
+            reason: status === 401 ? "http-401" : "captcha",
+            status,
+            message:
+              (payload && (payload.error_description || payload.error || payload.message)) ||
+              `Authentication or captcha challenge (HTTP ${status})`,
+          });
+        }
+        await activeController.waitWhilePaused();
+        continue;
+      }
+
+      if (response.ok === false) {
+        const err = new Error(
+          `PikPak API ${method} failed with HTTP ${status}${
+            payload && payload.error ? ` (${payload.error})` : ""
+          }`
+        );
+        err.status = status;
+        throw err;
+      }
+
+      return payload || {};
+    }
+  }
+
+  async function findOrCreateQuarantineFolder(options = {}) {
+    const {
+      apiBase,
+      name = DEFAULT_QUARANTINE_FOLDER_NAME,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+    } = options;
+
+    const targetName = String(name || DEFAULT_QUARANTINE_FOLDER_NAME).trim();
+    if (!targetName) throw new Error("Quarantine folder name cannot be empty");
+
+    let pageToken = "";
+    while (true) {
+      const url = buildListFilesUrl(apiBase, "", pageToken);
+      const data = await requestPikPakJsonWithRecovery({
+        apiBase,
+        url,
+        method: "GET",
+        fetchFn,
+        getLocalStorage,
+        getSessionStorage,
+        maxRetries,
+        baseBackoffMs,
+        maxBackoffMs,
+        sleepFn,
+        controller,
+        onRetry,
+        onAuthPause,
+      });
+
+      const items = Array.isArray(data.files) ? data.files : [];
+      for (const item of items) {
+        if (
+          item &&
+          item.kind === "drive#folder" &&
+          item.trashed !== true &&
+          item.name === targetName &&
+          item.id
+        ) {
+          return { id: String(item.id), name: targetName, created: false };
+        }
+      }
+
+      pageToken = typeof data.next_page_token === "string" ? data.next_page_token : "";
+      if (!pageToken) break;
+    }
+
+    const created = await requestPikPakJsonWithRecovery({
+      apiBase,
+      url: `${apiBase}/drive/v1/files`,
+      method: "POST",
+      body: {
+        kind: "drive#folder",
+        name: targetName,
+        parent_id: "",
+      },
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+    });
+
+    const folderId = String((created && (created.id || (created.file && created.file.id))) || "");
+    if (!folderId) {
+      throw new Error(`Failed to create quarantine folder '${targetName}': missing folder id`);
+    }
+    return { id: folderId, name: targetName, created: true };
+  }
+
+  async function batchMoveFiles(options = {}) {
+    const {
+      apiBase,
+      ids = [],
+      targetParentId = "",
+      chunkSize = DEFAULT_BATCH_CHUNK_SIZE,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+      onProgress = null,
+      onChunkSuccess = null,
+    } = options;
+
+    const chunks = chunkIdList(ids, chunkSize);
+    const total = chunks.reduce((sum, c) => sum + c.length, 0);
+    const movedIds = [];
+    let chunksCompleted = 0;
+
+    if (total === 0) {
+      return { movedIds: [], failedIds: [], cancelled: false, total: 0, chunksCompleted: 0 };
+    }
+
+    const activeController = controller || createActionController();
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i];
+      try {
+        await requestPikPakJsonWithRecovery({
+          apiBase,
+          url: `${apiBase}/drive/v1/files:batchMove`,
+          method: "POST",
+          body: {
+            ids: chunk,
+            to: { parent_id: String(targetParentId || "") },
+          },
+          fetchFn,
+          getLocalStorage,
+          getSessionStorage,
+          maxRetries,
+          baseBackoffMs,
+          maxBackoffMs,
+          sleepFn,
+          controller: activeController,
+          onRetry,
+          onAuthPause,
+        });
+      } catch (err) {
+        const movedSet = new Set(movedIds);
+        const failedIds = chunks.flat().filter((id) => !movedSet.has(id));
+        if (err && err.name === "AbortError") {
+          return {
+            movedIds,
+            failedIds,
+            cancelled: true,
+            total,
+            chunksCompleted,
+          };
+        }
+        err.movedIds = movedIds.slice();
+        err.failedIds = failedIds;
+        err.failedChunkIds = chunk.slice();
+        throw err;
+      }
+
+      movedIds.push(...chunk);
+      chunksCompleted += 1;
+      if (typeof onChunkSuccess === "function") {
+        await onChunkSuccess(chunk.slice(), movedIds.slice());
+      }
+      if (typeof onProgress === "function") {
+        onProgress({
+          processed: movedIds.length,
+          total,
+          chunkIndex: i + 1,
+          chunkCount: chunks.length,
+        });
+      }
+    }
+
+    return {
+      movedIds,
+      failedIds: [],
+      cancelled: false,
+      total,
+      chunksCompleted,
+    };
+  }
+
+  async function batchTrashFiles(options = {}) {
+    const {
+      apiBase,
+      ids = [],
+      chunkSize = DEFAULT_BATCH_CHUNK_SIZE,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+      onProgress = null,
+      onChunkSuccess = null,
+    } = options;
+
+    const chunks = chunkIdList(ids, chunkSize);
+    const total = chunks.reduce((sum, c) => sum + c.length, 0);
+    const trashedIds = [];
+    let chunksCompleted = 0;
+
+    if (total === 0) {
+      return { trashedIds: [], failedIds: [], cancelled: false, total: 0, chunksCompleted: 0 };
+    }
+
+    const activeController = controller || createActionController();
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i];
+      try {
+        await requestPikPakJsonWithRecovery({
+          apiBase,
+          url: `${apiBase}/drive/v1/files:batchTrash`,
+          method: "POST",
+          body: { ids: chunk },
+          fetchFn,
+          getLocalStorage,
+          getSessionStorage,
+          maxRetries,
+          baseBackoffMs,
+          maxBackoffMs,
+          sleepFn,
+          controller: activeController,
+          onRetry,
+          onAuthPause,
+        });
+      } catch (err) {
+        const trashedSet = new Set(trashedIds);
+        const failedIds = chunks.flat().filter((id) => !trashedSet.has(id));
+        if (err && err.name === "AbortError") {
+          return {
+            trashedIds,
+            failedIds,
+            cancelled: true,
+            total,
+            chunksCompleted,
+          };
+        }
+        err.trashedIds = trashedIds.slice();
+        err.failedIds = failedIds;
+        throw err;
+      }
+
+      trashedIds.push(...chunk);
+      chunksCompleted += 1;
+      if (typeof onChunkSuccess === "function") {
+        await onChunkSuccess(chunk.slice(), trashedIds.slice());
+      }
+      if (typeof onProgress === "function") {
+        onProgress({
+          processed: trashedIds.length,
+          total,
+          chunkIndex: i + 1,
+          chunkCount: chunks.length,
+        });
+      }
+    }
+
+    return {
+      trashedIds,
+      failedIds: [],
+      cancelled: false,
+      total,
+      chunksCompleted,
+    };
+  }
+
+  function groupReceiptItemsByParent(receipt) {
+    const byParent = new Map();
+    const items = receipt && Array.isArray(receipt.items) ? receipt.items : [];
+    for (const item of items) {
+      if (!item || typeof item.id !== "string" || !item.id.trim()) continue;
+      const parentId = typeof item.original_parent_id === "string" ? item.original_parent_id : "";
+      let bucket = byParent.get(parentId);
+      if (!bucket) {
+        bucket = { parentId, ids: [], items: [] };
+        byParent.set(parentId, bucket);
+      }
+      bucket.ids.push(item.id.trim());
+      bucket.items.push(item);
+    }
+    return Array.from(byParent.values());
+  }
+
+  async function undoMoveReceipt(options = {}) {
+    const {
+      apiBase,
+      receipt,
+      chunkSize = DEFAULT_BATCH_CHUNK_SIZE,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+      onProgress = null,
+    } = options;
+
+    const groups = groupReceiptItemsByParent(receipt);
+    const total = groups.reduce((sum, g) => sum + g.ids.length, 0);
+    const restoredIds = [];
+    const failedIds = [];
+    const failedGroups = [];
+    let groupsCompleted = 0;
+
+    for (let gIdx = 0; gIdx < groups.length; gIdx += 1) {
+      const group = groups[gIdx];
+      const baseDone = restoredIds.length;
+      try {
+        const res = await batchMoveFiles({
+          apiBase,
+          ids: group.ids,
+          targetParentId: group.parentId,
+          chunkSize,
+          fetchFn,
+          getLocalStorage,
+          getSessionStorage,
+          maxRetries,
+          baseBackoffMs,
+          maxBackoffMs,
+          sleepFn,
+          controller,
+          onRetry,
+          onAuthPause,
+          onProgress(p) {
+            if (typeof onProgress === "function") {
+              onProgress({
+                processed: baseDone + p.processed,
+                total,
+                groupIndex: gIdx + 1,
+                groupCount: groups.length,
+              });
+            }
+          },
+        });
+        restoredIds.push(...res.movedIds);
+        if (res.cancelled) {
+          const restoredSet = new Set(restoredIds);
+          const remainingIds = groups.flatMap((g) => g.ids).filter((id) => !restoredSet.has(id));
+          return {
+            restoredIds,
+            failedIds: remainingIds,
+            failedGroups,
+            cancelled: true,
+            groupsCompleted,
+            total,
+          };
+        }
+        groupsCompleted += 1;
+      } catch (err) {
+        if (Array.isArray(err.movedIds)) {
+          restoredIds.push(...err.movedIds);
+        }
+        const restoredSet = new Set(restoredIds);
+        if (err && err.status === 404) {
+          const groupFailed = group.ids.filter((id) => !restoredSet.has(id));
+          failedIds.push(...groupFailed);
+          failedGroups.push({
+            parentId: group.parentId,
+            status: 404,
+            ids: groupFailed,
+            message: err.message || "Original folder not found (HTTP 404)",
+          });
+          continue;
+        }
+        err.restoredIds = restoredIds.slice();
+        err.failedIds = groups.flatMap((g) => g.ids).filter((id) => !restoredSet.has(id));
+        err.failedGroups = failedGroups.slice();
+        throw err;
+      }
+    }
+
+    return {
+      restoredIds,
+      failedIds,
+      failedGroups,
+      cancelled: false,
+      groupsCompleted,
+      total,
+    };
+  }
+
+  function isValidHttpsPreviewUrl(url) {
+    if (typeof url !== "string") return false;
+    const trimmed = url.trim();
+    if (!trimmed) return false;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:";
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Extracts valid https:// stream URLs from a PikPak file detail response
+   * (`medias[]` entries first, then `web_content_link`) plus an optional enlarged thumbnail URL.
+   */
+  function extractPreviewStreamUrls(detail) {
+    const raw = detail && typeof detail === "object" ? detail : {};
+    const preferredStreams = [];
+    const otherStreams = [];
+    const seen = new Set();
+
+    const pushStream = (candidate, isPreferred = false) => {
+      if (!isValidHttpsPreviewUrl(candidate)) return;
+      const clean = candidate.trim();
+      if (seen.has(clean)) return;
+      seen.add(clean);
+      if (isPreferred) {
+        preferredStreams.push(clean);
+      } else {
+        otherStreams.push(clean);
+      }
+    };
+
+    if (Array.isArray(raw.medias)) {
+      for (const media of raw.medias) {
+        if (!media || typeof media !== "object") continue;
+        const mime = String(media.mime_type || media.video?.mime_type || "").toLowerCase();
+        const mediaName = String(media.media_name || "").toLowerCase();
+        const isMp4 = mime.includes("mp4") || mediaName.includes("mp4");
+        const candidates = [
+          media.link && typeof media.link === "object" ? media.link.url : null,
+          typeof media.link === "string" ? media.link : null,
+          media.url,
+          media.video && typeof media.video === "object" ? media.video.url : null,
+        ];
+        for (const c of candidates) {
+          pushStream(c, isMp4);
+        }
+      }
+    }
+
+    pushStream(raw.web_content_link, false);
+
+    const streams = [...preferredStreams, ...otherStreams];
+    const thumbnailUrl = isValidHttpsPreviewUrl(raw.thumbnail_link) ? raw.thumbnail_link.trim() : "";
+
+    return {
+      streamUrl: streams[0] || "",
+      streams,
+      thumbnailUrl,
+    };
+  }
+
+  /**
+   * On-demand single-file detail fetch (`GET /drive/v1/files/<file_id>`) for Quick Video Preview.
+   * Uses the standard PikPak fetch + dynamic auth/retry pipeline restricted to ALLOWED_API_HOSTS.
+   */
+  async function fetchFileDetail(options = {}) {
+    const {
+      apiBase,
+      fileId,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      maxAuthRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+    } = options;
+
+    const cleanBase = typeof apiBase === "string" ? apiBase.trim().replace(/\/+$/, "") : "";
+    if (!ALLOWED_API_BASES.has(cleanBase)) {
+      throw new Error("fetchFileDetail requires an allowlisted PikPak apiBase");
+    }
+    const cleanId = typeof fileId === "string" ? fileId.trim() : "";
+    if (!cleanId) {
+      throw new Error("fetchFileDetail requires a non-empty fileId");
+    }
+
+    const url = `${cleanBase}/drive/v1/files/${encodeURIComponent(cleanId)}`;
+    const raw = await requestPikPakJsonWithRecovery({
+      apiBase: cleanBase,
+      url,
+      method: "GET",
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      maxAuthRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+    });
+
+    const mediaInfo = extractPreviewStreamUrls(raw);
+    return {
+      raw,
+      file: normalizeFileRecord(raw),
+      streamUrl: mediaInfo.streamUrl,
+      streams: mediaInfo.streams,
+      thumbnailUrl: mediaInfo.thumbnailUrl,
+    };
+  }
+
+  // === MODULE: src/cache-db.js ===
+  const CACHE_DB_NAME = "PikPakDedupeCacheDB";
+  const CACHE_DB_VERSION = 2;
+  const CACHE_SCHEMA_VERSION = 1;
+
+  const FILE_RECORD_FIELDS = [
+    "id",
+    "parent_id",
+    "path",
+    "name",
+    "size",
+    "hash",
+    "mime_type",
+    "file_extension",
+    "created_time",
+    "modified_time",
+    "duration",
+    "width",
+    "height",
+    "thumbnail_link",
+    "dhash",
+  ];
+
+  function toNumberOrNull(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  function normalizeCacheDHash(value) {
+    if (value === null || value === undefined || value === "") return null;
+    if (typeof value !== "string") return null;
+    const clean = value.trim().toLowerCase();
+    return /^[0-9a-f]{16}$/.test(clean) ? clean : null;
+  }
+
+  function sanitizeProtectedFolderEntries(list) {
+    const arr = Array.isArray(list) ? list : typeof list === "string" ? [list] : [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of arr) {
+      if (typeof raw !== "string") continue;
+      let s = raw.trim().replace(/\\+/g, "/").replace(/\/+/g, "/");
+      if (!s) continue;
+      if (!s.startsWith("/")) s = `/${s}`;
+      if (s.length > 1 && s.endsWith("/")) s = s.replace(/\/+$/g, "");
+      if (!s || s === "/") continue;
+      const lower = s.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push(s);
+    }
+    return out;
+  }
+
+  function sanitizeFileRecord(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    const name = typeof raw.name === "string" ? raw.name : "";
+    if (!id || !name) return null;
+
+    const sizeNum = Number(raw.size);
+    const size = Number.isFinite(sizeNum) && sizeNum >= 0 ? Math.floor(sizeNum) : 0;
+
+    return {
+      id,
+      parent_id: typeof raw.parent_id === "string" ? raw.parent_id : "",
+      path: typeof raw.path === "string" ? raw.path : `/${name}`,
+      name,
+      size,
+      hash: typeof raw.hash === "string" ? raw.hash.trim().toLowerCase() : "",
+      mime_type: typeof raw.mime_type === "string" ? raw.mime_type : "",
+      file_extension: typeof raw.file_extension === "string" ? raw.file_extension.toLowerCase() : "",
+      created_time: typeof raw.created_time === "string" ? raw.created_time : "",
+      modified_time: typeof raw.modified_time === "string" ? raw.modified_time : "",
+      duration: toNumberOrNull(raw.duration),
+      width: toNumberOrNull(raw.width),
+      height: toNumberOrNull(raw.height),
+      thumbnail_link: typeof raw.thumbnail_link === "string" ? raw.thumbnail_link : "",
+      dhash: typeof raw.dhash === "string" && raw.dhash.trim() ? raw.dhash.trim() : null,
+    };
+  }
+
+  /**
+   * Upsert merge helper: preserves existing cached `dhash` when `id`, `hash`,
+   * and `modified_time` are unchanged and incoming record has no `dhash`.
+   */
+  function mergeFileRecord(existing, incoming) {
+    const next = sanitizeFileRecord(incoming);
+    if (!next) return null;
+    if (!existing || typeof existing !== "object") return next;
+
+    const sameIdentity =
+      existing.id === next.id &&
+      existing.hash === next.hash &&
+      existing.modified_time === next.modified_time;
+
+    if (sameIdentity && next.dhash === null && typeof existing.dhash === "string" && existing.dhash) {
+      return { ...next, dhash: existing.dhash };
+    }
+    return next;
+  }
+
+  function buildCacheExport({ files = [], meta = {}, exportedAt = new Date().toISOString() } = {}) {
+    const sanitized = [];
+    for (const item of files) {
+      const clean = sanitizeFileRecord(item);
+      if (clean) sanitized.push(clean);
+    }
+    return {
+      schemaVersion: CACHE_SCHEMA_VERSION,
+      exportedAt,
+      meta: meta && typeof meta === "object" ? { ...meta } : {},
+      files: sanitized,
+    };
+  }
+
+  function validateAndParseCacheImport(input) {
+    let parsed = input;
+    if (typeof input === "string") {
+      try {
+        parsed = JSON.parse(input);
+      } catch {
+        return { ok: false, error: "Invalid JSON syntax." };
+      }
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "Import payload must be a JSON object." };
+    }
+
+    if (parsed.schemaVersion !== CACHE_SCHEMA_VERSION) {
+      return {
+        ok: false,
+        error: `Unsupported schemaVersion: expected ${CACHE_SCHEMA_VERSION}, got ${String(parsed.schemaVersion)}.`,
+      };
+    }
+
+    if (!Array.isArray(parsed.files)) {
+      return { ok: false, error: "Import payload is missing a 'files' array." };
+    }
+
+    const files = [];
+    for (let i = 0; i < parsed.files.length; i += 1) {
+      const clean = sanitizeFileRecord(parsed.files[i]);
+      if (!clean) {
+        return {
+          ok: false,
+          error: `Invalid file record at index ${i}: 'id' and 'name' are required strings.`,
+        };
+      }
+      files.push(clean);
+    }
+
+    const meta =
+      parsed.meta && typeof parsed.meta === "object" && !Array.isArray(parsed.meta)
+        ? { ...parsed.meta }
+        : {};
+
+    return {
+      ok: true,
+      data: {
+        schemaVersion: CACHE_SCHEMA_VERSION,
+        exportedAt: typeof parsed.exportedAt === "string" ? parsed.exportedAt : new Date().toISOString(),
+        meta,
+        files,
+      },
+    };
+  }
+
+  function buildMoveReceipt({
+    targetFolderId = "",
+    items = [],
+    now = new Date(),
+    status = "pending",
+  } = {}) {
+    const dateObj = now instanceof Date ? now : new Date(now);
+    const iso = dateObj.toISOString().replace(/\.\d{3}Z$/, "Z");
+    const receiptId = `move_${iso.replace(/:/g, "-")}`;
+    const cleanItems = [];
+    const seen = new Set();
+
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || typeof item.id !== "string" || !item.id.trim()) continue;
+      const id = item.id.trim();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      cleanItems.push({
+        id,
+        name: typeof item.name === "string" ? item.name : "",
+        original_parent_id:
+          typeof item.original_parent_id === "string"
+            ? item.original_parent_id
+            : typeof item.parent_id === "string"
+            ? item.parent_id
+            : "",
+        original_path:
+          typeof item.original_path === "string"
+            ? item.original_path
+            : typeof item.path === "string"
+            ? item.path
+            : "",
+      });
+    }
+
+    return {
+      receiptId,
+      createdAt: iso,
+      targetFolderId: String(targetFolderId || ""),
+      status,
+      items: cleanItems,
+    };
+  }
+
+  function filterReceiptToMovedIds(
+    receipt,
+    movedIds,
+    { status = "completed", uncertainIds = [] } = {}
+  ) {
+    if (!receipt || typeof receipt !== "object") return null;
+    const movedSet = new Set(Array.isArray(movedIds) ? movedIds : []);
+    const uncertainSet = new Set(Array.isArray(uncertainIds) ? uncertainIds : []);
+    const filteredItems = [];
+
+    for (const item of Array.isArray(receipt.items) ? receipt.items : []) {
+      if (movedSet.has(item.id)) {
+        const clean = { ...item };
+        delete clean.uncertain;
+        filteredItems.push(clean);
+      } else if (uncertainSet.has(item.id)) {
+        filteredItems.push({ ...item, uncertain: true });
+      }
+    }
+
+    return {
+      receiptId: receipt.receiptId,
+      createdAt: receipt.createdAt,
+      targetFolderId: receipt.targetFolderId,
+      status,
+      items: filteredItems,
+    };
+  }
+
+  function idbRequestToPromise(req) {
+    return new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("IndexedDB request failed"));
+    });
+  }
+
+  function idbTxDone(tx) {
+    return new Promise((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+    });
+  }
+
+  function createCacheDb({
+    dbName = CACHE_DB_NAME,
+    version = CACHE_DB_VERSION,
+    indexedDBImpl = typeof indexedDB !== "undefined" ? indexedDB : null,
+  } = {}) {
+    let dbPromise = null;
+
+    function open() {
+      if (dbPromise) return dbPromise;
+      if (!indexedDBImpl) {
+        return Promise.reject(new Error("IndexedDB is not available in this environment."));
+      }
+      dbPromise = new Promise((resolve, reject) => {
+        const req = indexedDBImpl.open(dbName, version);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("files")) {
+            const store = db.createObjectStore("files", { keyPath: "id" });
+            store.createIndex("by_parent_id", "parent_id", { unique: false });
+            store.createIndex("by_hash", "hash", { unique: false });
+          }
+          if (!db.objectStoreNames.contains("meta")) {
+            db.createObjectStore("meta", { keyPath: "key" });
+          }
+          if (!db.objectStoreNames.contains("receipts")) {
+            db.createObjectStore("receipts", { keyPath: "receiptId" });
+          }
+        };
+        req.onblocked = () => {
+          dbPromise = null;
+          reject(
+            new Error(
+              "IndexedDB upgrade blocked by another open PikPak tab. Close other tabs and retry."
+            )
+          );
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            db.close();
+            dbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          dbPromise = null;
+          reject(req.error || new Error("Failed to open IndexedDB"));
+        };
+      });
+      return dbPromise;
+    }
+
+    /**
+     * Upsert file records without clearing the store.
+     * Preserves cached `dhash` when `id`, `hash`, and `modified_time` are unchanged.
+     */
+    async function upsertFiles(records, { preserveDhash = true } = {}) {
+      if (!Array.isArray(records) || records.length === 0) return 0;
+      const db = await open();
+      const tx = db.transaction(["files"], "readwrite");
+      const store = tx.objectStore("files");
+
+      let count = 0;
+      for (const raw of records) {
+        const clean = sanitizeFileRecord(raw);
+        if (!clean) continue;
+
+        if (preserveDhash) {
+          const existing = await idbRequestToPromise(store.get(clean.id));
+          const merged = mergeFileRecord(existing, clean);
+          if (merged) {
+            store.put(merged);
+            count += 1;
+          }
+        } else {
+          store.put(clean);
+          count += 1;
+        }
+      }
+
+      await idbTxDone(tx);
+      return count;
+    }
+
+    async function getAllFiles() {
+      const db = await open();
+      const tx = db.transaction(["files"], "readonly");
+      const store = tx.objectStore("files");
+      const result = await idbRequestToPromise(store.getAll());
+      await idbTxDone(tx);
+      return Array.isArray(result) ? result : [];
+    }
+
+    async function countFiles() {
+      const db = await open();
+      const tx = db.transaction(["files"], "readonly");
+      const store = tx.objectStore("files");
+      const count = await idbRequestToPromise(store.count());
+      await idbTxDone(tx);
+      return typeof count === "number" ? count : 0;
+    }
+
+    async function clearFiles() {
+      const db = await open();
+      const tx = db.transaction(["files"], "readwrite");
+      tx.objectStore("files").clear();
+      await idbTxDone(tx);
+    }
+
+    async function setMeta(key, value) {
+      const db = await open();
+      const tx = db.transaction(["meta"], "readwrite");
+      tx.objectStore("meta").put({ key: String(key), value });
+      await idbTxDone(tx);
+    }
+
+    async function getMeta(key) {
+      const db = await open();
+      const tx = db.transaction(["meta"], "readonly");
+      const entry = await idbRequestToPromise(tx.objectStore("meta").get(String(key)));
+      await idbTxDone(tx);
+      return entry ? entry.value : null;
+    }
+
+    async function getAllMeta() {
+      const db = await open();
+      const tx = db.transaction(["meta"], "readonly");
+      const entries = await idbRequestToPromise(tx.objectStore("meta").getAll());
+      await idbTxDone(tx);
+      const out = {};
+      for (const entry of entries || []) {
+        if (entry && typeof entry.key === "string") {
+          out[entry.key] = entry.value;
+        }
+      }
+      return out;
+    }
+
+    async function removeFilesByIds(ids) {
+      if (!Array.isArray(ids) || ids.length === 0) return 0;
+      const db = await open();
+      const tx = db.transaction(["files"], "readwrite");
+      const store = tx.objectStore("files");
+      let removed = 0;
+      for (const id of ids) {
+        if (typeof id === "string" && id.trim()) {
+          store.delete(id.trim());
+          removed += 1;
+        }
+      }
+      await idbTxDone(tx);
+      return removed;
+    }
+
+    async function updateFilesLocation(updates) {
+      if (!Array.isArray(updates) || updates.length === 0) return 0;
+      const db = await open();
+      const tx = db.transaction(["files"], "readwrite");
+      const store = tx.objectStore("files");
+      let updated = 0;
+      for (const u of updates) {
+        if (!u || typeof u.id !== "string" || !u.id.trim()) continue;
+        const existing = await idbRequestToPromise(store.get(u.id.trim()));
+        if (!existing) continue;
+        const next = {
+          ...existing,
+          parent_id: typeof u.parent_id === "string" ? u.parent_id : existing.parent_id,
+          path: typeof u.path === "string" && u.path ? u.path : existing.path,
+        };
+        store.put(next);
+        updated += 1;
+      }
+      await idbTxDone(tx);
+      return updated;
+    }
+
+    async function updateFileDHashes(updates) {
+      if (!Array.isArray(updates) || updates.length === 0) return 0;
+      const db = await open();
+      const tx = db.transaction(["files"], "readwrite");
+      const store = tx.objectStore("files");
+      let updated = 0;
+      for (const u of updates) {
+        if (!u || typeof u.id !== "string" || !u.id.trim()) continue;
+        const cleanHash = normalizeCacheDHash(u.dhash);
+        if (u.dhash !== null && cleanHash === null) continue;
+        const existing = await idbRequestToPromise(store.get(u.id.trim()));
+        if (!existing) continue;
+        store.put({
+          ...existing,
+          dhash: cleanHash,
+        });
+        updated += 1;
+      }
+      await idbTxDone(tx);
+      return updated;
+    }
+
+    async function saveReceipt(receipt) {
+      if (!receipt || typeof receipt.receiptId !== "string" || !receipt.receiptId) {
+        throw new Error("saveReceipt requires a receipt with a valid receiptId");
+      }
+      const db = await open();
+      const tx = db.transaction(["receipts"], "readwrite");
+      tx.objectStore("receipts").put(receipt);
+      await idbTxDone(tx);
+      return receipt;
+    }
+
+    async function getReceipts() {
+      const db = await open();
+      const tx = db.transaction(["receipts"], "readonly");
+      const list = await idbRequestToPromise(tx.objectStore("receipts").getAll());
+      await idbTxDone(tx);
+      return (Array.isArray(list) ? list : []).sort((a, b) =>
+        String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
+      );
+    }
+
+    async function getLatestReceipt() {
+      const list = await getReceipts();
+      return list.length > 0 ? list[0] : null;
+    }
+
+    async function deleteReceipt(receiptId) {
+      if (!receiptId) return;
+      const db = await open();
+      const tx = db.transaction(["receipts"], "readwrite");
+      tx.objectStore("receipts").delete(String(receiptId));
+      await idbTxDone(tx);
+    }
+
+    async function getProtectedFolders() {
+      const raw = await getMeta("protectedFolders");
+      return sanitizeProtectedFolderEntries(raw);
+    }
+
+    async function setProtectedFolders(folders) {
+      const clean = sanitizeProtectedFolderEntries(folders);
+      await setMeta("protectedFolders", clean);
+      return clean;
+    }
+
+    async function clearAll() {
+      const db = await open();
+      const tx = db.transaction(["files", "meta"], "readwrite");
+      tx.objectStore("files").clear();
+      tx.objectStore("meta").clear();
+      await idbTxDone(tx);
+    }
+
+    return {
+      open,
+      upsertFiles,
+      getAllFiles,
+      countFiles,
+      clearFiles,
+      removeFilesByIds,
+      updateFilesLocation,
+      updateFileDHashes,
+      setMeta,
+      getMeta,
+      getAllMeta,
+      getProtectedFolders,
+      setProtectedFolders,
+      saveReceipt,
+      getReceipts,
+      getLatestReceipt,
+      deleteReceipt,
+      clearAll,
+    };
+  }
+
+  /**
+   * Lightweight in-memory cache store with the exact same interface as createCacheDb,
+   * useful for unit tests and environments without IndexedDB.
+   */
+  function createMemoryCacheDb() {
+    const filesMap = new Map();
+    const metaMap = new Map();
+    const receiptsMap = new Map();
+
+    return {
+      async open() {
+        return true;
+      },
+      async upsertFiles(records, { preserveDhash = true } = {}) {
+        let count = 0;
+        for (const raw of records || []) {
+          const clean = sanitizeFileRecord(raw);
+          if (!clean) continue;
+          const next = preserveDhash ? mergeFileRecord(filesMap.get(clean.id), clean) : clean;
+          if (next) {
+            filesMap.set(next.id, next);
+            count += 1;
+          }
+        }
+        return count;
+      },
+      async getAllFiles() {
+        return Array.from(filesMap.values());
+      },
+      async countFiles() {
+        return filesMap.size;
+      },
+      async clearFiles() {
+        filesMap.clear();
+      },
+      async removeFilesByIds(ids) {
+        let removed = 0;
+        for (const id of ids || []) {
+          if (filesMap.delete(id)) removed += 1;
+        }
+        return removed;
+      },
+      async updateFilesLocation(updates) {
+        let updated = 0;
+        for (const u of updates || []) {
+          const existing = u && filesMap.get(u.id);
+          if (!existing) continue;
+          filesMap.set(u.id, {
+            ...existing,
+            parent_id: typeof u.parent_id === "string" ? u.parent_id : existing.parent_id,
+            path: typeof u.path === "string" && u.path ? u.path : existing.path,
+          });
+          updated += 1;
+        }
+        return updated;
+      },
+      async updateFileDHashes(updates) {
+        let updated = 0;
+        for (const u of updates || []) {
+          if (!u || typeof u.id !== "string" || !u.id.trim()) continue;
+          const cleanHash = normalizeCacheDHash(u.dhash);
+          if (u.dhash !== null && cleanHash === null) continue;
+          const existing = filesMap.get(u.id.trim());
+          if (!existing) continue;
+          filesMap.set(existing.id, {
+            ...existing,
+            dhash: cleanHash,
+          });
+          updated += 1;
+        }
+        return updated;
+      },
+      async setMeta(key, value) {
+        metaMap.set(String(key), value);
+      },
+      async getMeta(key) {
+        return metaMap.has(String(key)) ? metaMap.get(String(key)) : null;
+      },
+      async getAllMeta() {
+        return Object.fromEntries(metaMap.entries());
+      },
+      async getProtectedFolders() {
+        return sanitizeProtectedFolderEntries(metaMap.get("protectedFolders"));
+      },
+      async setProtectedFolders(folders) {
+        const clean = sanitizeProtectedFolderEntries(folders);
+        metaMap.set("protectedFolders", clean);
+        return clean;
+      },
+      async saveReceipt(receipt) {
+        if (!receipt || !receipt.receiptId) {
+          throw new Error("saveReceipt requires a receipt with a valid receiptId");
+        }
+        receiptsMap.set(receipt.receiptId, receipt);
+        return receipt;
+      },
+      async getReceipts() {
+        return Array.from(receiptsMap.values()).sort((a, b) =>
+          String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
+        );
+      },
+      async getLatestReceipt() {
+        const list = await this.getReceipts();
+        return list.length > 0 ? list[0] : null;
+      },
+      async deleteReceipt(receiptId) {
+        receiptsMap.delete(String(receiptId));
+      },
+      async clearAll() {
+        filesMap.clear();
+        metaMap.clear();
+      },
+    };
+  }
+
+  // === MODULE: src/dedupe-dhash.js ===
+  const DHASH_PRESET_THRESHOLDS = {
+    strict: 4,
+    balanced: 7,
+    loose: 10,
+  };
+
+  const DHASH_MAX_THRESHOLD = 16;
+  const DHASH_DEFAULT_CONCURRENCY = 3;
+  const DHASH_MAX_CONCURRENCY = 3;
+  const DHASH_DEFAULT_TIMEOUT_MS = 15000;
+
+  const DHASH_VIDEO_EXTENSIONS = new Set([
+    "mp4",
+    "mkv",
+    "avi",
+    "mov",
+    "wmv",
+    "flv",
+    "webm",
+    "m4v",
+    "mpg",
+    "mpeg",
+    "ts",
+    "m2ts",
+    "3gp",
+    "rmvb",
+    "rm",
+    "vob",
+    "ogv",
+  ]);
+
+  const DHASH_HEX_POPCOUNT = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+  const DHASH_HEX_REGEX = /^[0-9a-f]{16}$/;
+
+  function dhashPopcount32(v) {
+    let x = v >>> 0;
+    x -= (x >>> 1) & 0x55555555;
+    x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+    return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+  }
+
+  function normalizeDHashHex(hex) {
+    if (typeof hex !== "string") return null;
+    const clean = hex.trim().toLowerCase();
+    return DHASH_HEX_REGEX.test(clean) ? clean : null;
+  }
+
+  function isDegenerateDHash(hex) {
+    const clean = normalizeDHashHex(hex);
+    if (!clean) return true;
+    return clean === "0000000000000000" || clean === "ffffffffffffffff";
+  }
+
+  function isValidHttpsThumbUrl(url) {
+    if (typeof url !== "string") return false;
+    const trimmed = url.trim();
+    if (!trimmed) return false;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:";
+    } catch {
+      return false;
+    }
+  }
+
+  function isVideoFileRecord(file) {
+    if (!file || typeof file !== "object") return false;
+    if (typeof file.mime_type === "string" && file.mime_type.trim().toLowerCase().startsWith("video/")) {
+      return true;
+    }
+    let ext = typeof file.file_extension === "string" ? file.file_extension.trim().toLowerCase() : "";
+    if (!ext && typeof file.name === "string") {
+      const dot = file.name.lastIndexOf(".");
+      if (dot > 0 && dot < file.name.length - 1) {
+        ext = file.name.slice(dot + 1).toLowerCase();
+      }
+    }
+    ext = ext.replace(/^\./, "");
+    return Boolean(ext && DHASH_VIDEO_EXTENSIONS.has(ext));
+  }
+
+  function rgbaToGrayscale9x8(rgbaData) {
+    if (!rgbaData || rgbaData.length < 9 * 8 * 4) {
+      throw new Error("rgbaToGrayscale9x8 requires at least 288 RGBA bytes (9x8x4)");
+    }
+    const gray = new Float32Array(72);
+    for (let i = 0; i < 72; i += 1) {
+      const off = i * 4;
+      gray[i] = 0.299 * rgbaData[off] + 0.587 * rgbaData[off + 1] + 0.114 * rgbaData[off + 2];
+    }
+    return gray;
+  }
+
+  /**
+   * Computes a 64-bit difference hash (dHash) from 72 grayscale pixel values (9 cols x 8 rows).
+   * Each row performs 8 horizontal comparisons `px[x] > px[x+1]` -> 1 byte (2 hex chars).
+   * Returns a 16-character lowercase hex string.
+   */
+  function computeDHashFromGrayscale9x8(pixels72) {
+    if (!pixels72 || typeof pixels72.length !== "number" || pixels72.length !== 72) {
+      throw new Error("computeDHashFromGrayscale9x8 requires exactly 72 grayscale pixels (9x8)");
+    }
+    let hex = "";
+    for (let row = 0; row < 8; row += 1) {
+      let byteVal = 0;
+      const rowOffset = row * 9;
+      for (let col = 0; col < 8; col += 1) {
+        const left = Number(pixels72[rowOffset + col]);
+        const right = Number(pixels72[rowOffset + col + 1]);
+        if (!Number.isFinite(left) || !Number.isFinite(right)) {
+          throw new Error("computeDHashFromGrayscale9x8 received non-finite pixel value");
+        }
+        byteVal = (byteVal << 1) | (left > right ? 1 : 0);
+      }
+      hex += byteVal.toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+
+  /**
+   * Exact Hamming distance (0..64) between two 16-char 64-bit hex strings.
+   * Returns null if either input is not a valid 16-char hex string.
+   */
+  function hammingDistanceHex64(hexA, hexB) {
+    const a = normalizeDHashHex(hexA);
+    const b = normalizeDHashHex(hexB);
+    if (!a || !b) return null;
+    let dist = 0;
+    for (let i = 0; i < 16; i += 1) {
+      dist += DHASH_HEX_POPCOUNT[parseInt(a[i], 16) ^ parseInt(b[i], 16)];
+    }
+    return dist;
+  }
+
+  function dhashNormalizeDurationSec(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return num > 86400 ? num / 1000 : num;
+  }
+
+  function isDurationProximityCompatible(durA, durB) {
+    const a = dhashNormalizeDurationSec(durA);
+    const b = dhashNormalizeDurationSec(durB);
+    if (a === null || b === null) return true;
+    const maxDur = Math.max(a, b);
+    return Math.abs(a - b) <= Math.max(5, 0.05 * maxDur) + 1e-9;
+  }
+
+  function resolveDHashThreshold(preset = "balanced", manualThreshold = null) {
+    if (manualThreshold !== null && manualThreshold !== undefined && manualThreshold !== "") {
+      const num = Number(manualThreshold);
+      if (Number.isFinite(num)) {
+        return Math.max(0, Math.min(DHASH_MAX_THRESHOLD, Math.round(num)));
+      }
+    }
+    return DHASH_PRESET_THRESHOLDS[preset] ?? DHASH_PRESET_THRESHOLDS.balanced;
+  }
+
+  function dhashIsFileInQuarantine(file, quarantinePrefixLower, excludedParentSet) {
+    if (file.parent_id && excludedParentSet.has(file.parent_id)) {
+      return true;
+    }
+    if (quarantinePrefixLower && typeof file.path === "string") {
+      const lowerPath = file.path.trim().toLowerCase();
+      if (
+        lowerPath.startsWith(quarantinePrefixLower) ||
+        lowerPath === quarantinePrefixLower.slice(0, -1)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function dhashCollapseTier1Clones(files) {
+    const exactBuckets = new Map();
+    for (const file of files) {
+      const hash = typeof file.hash === "string" ? file.hash.trim().toLowerCase() : "";
+      const size = Number(file.size);
+      if (!hash || !Number.isFinite(size) || size < 0) continue;
+      const key = `${hash}::${Math.floor(size)}`;
+      let list = exactBuckets.get(key);
+      if (!list) {
+        list = [];
+        exactBuckets.set(key, list);
+      }
+      list.push(file);
+    }
+
+    const collapsedCloneIds = new Set();
+    for (const items of exactBuckets.values()) {
+      if (items.length < 2) continue;
+      const sorted = items.slice().sort((a, b) => {
+        const sizeDiff = (Number(b.size) || 0) - (Number(a.size) || 0);
+        if (sizeDiff !== 0) return sizeDiff;
+        return String(a.id).localeCompare(String(b.id));
+      });
+      for (let i = 1; i < sorted.length; i += 1) {
+        collapsedCloneIds.add(sorted[i].id);
+      }
+    }
+
+    return files.filter((f) => !collapsedCloneIds.has(f.id));
+  }
+
+  function dhashLowerBoundByDur(arr, target) {
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (arr[mid].dur < target) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  function dhashUpperBoundByDur(arr, target) {
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (arr[mid].dur <= target) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  function dhashBuildGroup(anchorDhash, items, threshold, maxDistObserved) {
+    const sorted = items.slice().sort((a, b) => {
+      const sizeDiff = (Number(b.size) || 0) - (Number(a.size) || 0);
+      if (sizeDiff !== 0) return sizeDiff;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+    let totalBytes = 0;
+    let maxBytes = 0;
+    for (const item of sorted) {
+      const sz = Math.max(0, Number(item.size) || 0);
+      totalBytes += sz;
+      if (sz > maxBytes) maxBytes = sz;
+    }
+
+    const keyIds = sorted
+      .map((f) => f.id)
+      .sort()
+      .slice(0, 3)
+      .join("_");
+    const distSuffix = maxDistObserved === 0 ? "dist 0" : `max dist ${maxDistObserved}`;
+
+    return {
+      key: `visual:${anchorDhash.slice(0, 8)}:${keyIds}`,
+      tier: "visual",
+      label: `Visual dHash (≤${threshold} bits, ${distSuffix})`,
+      items: sorted,
+      count: sorted.length,
+      totalBytes,
+      recoverableBytes: Math.max(0, totalBytes - maxBytes),
+      maxHamming: maxDistObserved,
+      threshold,
+    };
+  }
+
+  /**
+   * Tier 2 visual duplicate grouping via 64-bit dHash anchor-based clustering.
+   * - Excludes quarantined files and collapses Tier 1 exact clones (unless pre-filtered).
+   * - Skips blank/degenerate hashes (`0000000000000000` / `ffffffffffffffff`).
+   * - Uses anchor-based clustering (zero transitive A->B->C chaining).
+   * - When `durationGuard` is true, pre-sorts videos with `duration > 0` and searches
+   *   only within the `±max(5s, 5%)` duration window so 10k+ libraries stay instant.
+   */
+  function groupVisualDuplicates(
+    files,
+    {
+      preset = "balanced",
+      maxDistance = null,
+      durationGuard = true,
+      quarantineFolderName = "_Duplicates_Review",
+      excludeParentIds = [],
+      preFiltered = false,
+    } = {}
+  ) {
+    const threshold = resolveDHashThreshold(preset, maxDistance);
+    let candidates = Array.isArray(files) ? files : [];
+
+    if (!preFiltered) {
+      const cleanQuarantineName = String(quarantineFolderName || "_Duplicates_Review")
+        .trim()
+        .replace(/^\/+|\/+$/g, "")
+        .toLowerCase();
+      const quarantinePrefixLower = cleanQuarantineName ? `/${cleanQuarantineName}/` : "";
+      const excludedParentSet = new Set(
+        (Array.isArray(excludeParentIds) ? excludeParentIds : [])
+          .map((id) => (typeof id === "string" ? id.trim() : ""))
+          .filter(Boolean)
+      );
+
+      const liveFiles = candidates.filter(
+        (f) =>
+          f &&
+          typeof f === "object" &&
+          typeof f.id === "string" &&
+          f.id &&
+          !dhashIsFileInQuarantine(f, quarantinePrefixLower, excludedParentSet)
+      );
+      candidates = dhashCollapseTier1Clones(liveFiles);
+    }
+
+    const entries = [];
+    for (const file of candidates) {
+      if (!file || typeof file !== "object" || !file.id) continue;
+      const cleanHash = normalizeDHashHex(file.dhash);
+      if (!cleanHash || isDegenerateDHash(cleanHash)) continue;
+      entries.push({
+        idx: 0,
+        file,
+        dhash: cleanHash,
+        hi: parseInt(cleanHash.slice(0, 8), 16) >>> 0,
+        lo: parseInt(cleanHash.slice(8, 16), 16) >>> 0,
+        dur: dhashNormalizeDurationSec(file.duration),
+        size: Math.max(0, Number(file.size) || 0),
+      });
+    }
+
+    if (entries.length < 2) return [];
+
+    // Deterministic anchor order: largest file first, then lexical ID
+    entries.sort((a, b) => b.size - a.size || String(a.file.id).localeCompare(String(b.file.id)));
+    for (let i = 0; i < entries.length; i += 1) {
+      entries[i].idx = i;
+    }
+
+    // Pre-sort duration > 0 entries for O(log N + window) matching when durationGuard is ON
+    const withDurSorted = [];
+    const noDurEntries = [];
+    if (durationGuard) {
+      for (let i = 0; i < entries.length; i += 1) {
+        if (entries[i].dur !== null) {
+          withDurSorted.push(entries[i]);
+        } else {
+          noDurEntries.push(entries[i]);
+        }
+      }
+      withDurSorted.sort((a, b) => a.dur - b.dur || a.idx - b.idx);
+    }
+
+    const assigned = new Uint8Array(entries.length);
+    const groups = [];
+
+    for (let i = 0; i < entries.length; i += 1) {
+      if (assigned[i]) continue;
+      const anchor = entries[i];
+      const matched = [anchor];
+      let maxDistObserved = 0;
+
+      if (durationGuard && anchor.dur !== null) {
+        // Exact window for |x - D| <= max(5, 0.05 * max(x, D)):
+        // lower = D - max(5, 0.05 * D), upper = max(D + 5, D / 0.95)
+        const lowerDur = anchor.dur - Math.max(5, 0.05 * anchor.dur) - 1e-9;
+        const upperDur = Math.max(anchor.dur + 5, anchor.dur / 0.95) + 1e-9;
+        const start = dhashLowerBoundByDur(withDurSorted, lowerDur);
+        const end = dhashUpperBoundByDur(withDurSorted, upperDur);
+
+        for (let k = start; k < end; k += 1) {
+          const cand = withDurSorted[k];
+          if (cand.idx <= i || assigned[cand.idx]) continue;
+          const dist = dhashPopcount32(anchor.hi ^ cand.hi) + dhashPopcount32(anchor.lo ^ cand.lo);
+          if (dist <= threshold && isDurationProximityCompatible(anchor.dur, cand.dur)) {
+            matched.push(cand);
+            if (dist > maxDistObserved) maxDistObserved = dist;
+          }
+        }
+
+        // Items lacking duration bypass duration guard
+        for (let k = 0; k < noDurEntries.length; k += 1) {
+          const cand = noDurEntries[k];
+          if (cand.idx <= i || assigned[cand.idx]) continue;
+          const dist = dhashPopcount32(anchor.hi ^ cand.hi) + dhashPopcount32(anchor.lo ^ cand.lo);
+          if (dist <= threshold) {
+            matched.push(cand);
+            if (dist > maxDistObserved) maxDistObserved = dist;
+          }
+        }
+      } else {
+        for (let j = i + 1; j < entries.length; j += 1) {
+          if (assigned[j]) continue;
+          const cand = entries[j];
+          const dist = dhashPopcount32(anchor.hi ^ cand.hi) + dhashPopcount32(anchor.lo ^ cand.lo);
+          if (dist <= threshold) {
+            matched.push(cand);
+            if (dist > maxDistObserved) maxDistObserved = dist;
+          }
+        }
+      }
+
+      if (matched.length >= 2) {
+        for (const entry of matched) assigned[entry.idx] = 1;
+        groups.push(
+          dhashBuildGroup(
+            anchor.dhash,
+            matched.map((e) => e.file),
+            threshold,
+            maxDistObserved
+          )
+        );
+      }
+    }
+
+    groups.sort(
+      (a, b) => b.recoverableBytes - a.recoverableBytes || b.count - a.count || a.key.localeCompare(b.key)
+    );
+    return groups;
+  }
+
+  function resolveDefaultGmRequest() {
+    if (typeof GM_xmlhttpRequest === "function") {
+      return GM_xmlhttpRequest;
+    }
+    if (typeof GM !== "undefined" && GM && typeof GM.xmlHttpRequest === "function") {
+      return GM.xmlHttpRequest.bind(GM);
+    }
+    return null;
+  }
+
+  function makeDHashAbortError() {
+    const err = new Error("Thumbnail hashing cancelled");
+    err.name = "AbortError";
+    return err;
+  }
+
+  /**
+   * Isolated GM_xmlhttpRequest wrapper for thumbnail image blobs ONLY.
+   * Hard security invariants:
+   * - Strictly validates `https://` URLs.
+   * - Strictly issues `method: "GET"`, `responseType: "blob"`, `anonymous: true`.
+   * - NEVER attaches any auth, captcha, device, or client headers.
+   */
+  function fetchThumbnailBlobViaGM({
+    url,
+    gmRequestFn = resolveDefaultGmRequest(),
+    timeoutMs = DHASH_DEFAULT_TIMEOUT_MS,
+    signal = null,
+  } = {}) {
+    if (!isValidHttpsThumbUrl(url)) {
+      return Promise.reject(new Error("Thumbnail URL must be a valid https:// URL"));
+    }
+    if (typeof gmRequestFn !== "function") {
+      return Promise.reject(new Error("GM_xmlhttpRequest is not available in this environment"));
+    }
+    if (signal && signal.aborted) {
+      return Promise.reject(makeDHashAbortError());
+    }
+
+    const cleanUrl = url.trim();
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let handle = null;
+
+      const cleanup = () => {
+        if (signal) signal.removeEventListener("abort", onSignalAbort);
+      };
+
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const succeed = (blob) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(blob);
+      };
+
+      const onSignalAbort = () => {
+        try {
+          if (handle && typeof handle.abort === "function") handle.abort();
+        } catch {
+          // ignore abort errors
+        }
+        fail(makeDHashAbortError());
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onSignalAbort, { once: true });
+      }
+
+      try {
+        handle = gmRequestFn({
+          method: "GET",
+          url: cleanUrl,
+          responseType: "blob",
+          anonymous: true,
+          timeout: timeoutMs,
+          onload(res) {
+            const status = typeof res?.status === "number" ? res.status : 0;
+            if (status < 200 || status >= 300) {
+              const err = new Error(`Thumbnail HTTP ${status}`);
+              err.status = status;
+              fail(err);
+              return;
+            }
+            const blob = res?.response;
+            if (!blob || (typeof blob.size === "number" && blob.size === 0)) {
+              fail(new Error("Empty thumbnail response"));
+              return;
+            }
+            succeed(blob);
+          },
+          onerror() {
+            fail(new Error("Thumbnail network request failed"));
+          },
+          ontimeout() {
+            fail(new Error("Thumbnail request timed out"));
+          },
+          onabort() {
+            fail(makeDHashAbortError());
+          },
+        });
+      } catch (err) {
+        fail(err);
+      }
+    });
+  }
+
+  function createOffscreenCanvas9x8() {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const canvas = document.createElement("canvas");
+      canvas.width = 9;
+      canvas.height = 8;
+      return canvas;
+    }
+    if (typeof OffscreenCanvas === "function") {
+      return new OffscreenCanvas(9, 8);
+    }
+    throw new Error("Canvas API is not available for thumbnail hashing");
+  }
+
+  function decodeBlobWithImageElement(blob, ImageCtor, URLImpl) {
+    return new Promise((resolve, reject) => {
+      if (typeof ImageCtor !== "function" || !URLImpl || typeof URLImpl.createObjectURL !== "function") {
+        reject(new Error("Image/URL fallback decoder unavailable"));
+        return;
+      }
+      const objUrl = URLImpl.createObjectURL(blob);
+      const img = new ImageCtor();
+      const cleanup = () => {
+        try {
+          URLImpl.revokeObjectURL(objUrl);
+        } catch {
+          // ignore revoke errors
+        }
+      };
+      img.onload = () => {
+        cleanup();
+        resolve(img);
+      };
+      img.onerror = () => {
+        cleanup();
+        reject(new Error("Corrupt or unsupported thumbnail image"));
+      };
+      img.src = objUrl;
+    });
+  }
+
+  async function decodeBlobToDHash(
+    blob,
+    {
+      createImageBitmapFn =
+        typeof window !== "undefined" && typeof window.createImageBitmap === "function"
+          ? window.createImageBitmap.bind(window)
+          : typeof createImageBitmap === "function"
+          ? createImageBitmap
+          : null,
+      createCanvasFn = createOffscreenCanvas9x8,
+      ImageCtor =
+        typeof window !== "undefined" && typeof window.Image === "function"
+          ? window.Image
+          : typeof Image === "function"
+          ? Image
+          : null,
+      URLImpl =
+        typeof window !== "undefined" && window.URL
+          ? window.URL
+          : typeof URL !== "undefined"
+          ? URL
+          : null,
+    } = {}
+  ) {
+    let source = null;
+    let shouldCloseBitmap = false;
+
+    if (typeof createImageBitmapFn === "function") {
+      try {
+        source = await createImageBitmapFn(blob);
+        shouldCloseBitmap = Boolean(source && typeof source.close === "function");
+      } catch {
+        source = null;
+      }
+    }
+
+    if (!source) {
+      source = await decodeBlobWithImageElement(blob, ImageCtor, URLImpl);
+    }
+
+    try {
+      const canvas = createCanvasFn();
+      canvas.width = 9;
+      canvas.height = 8;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true }) || canvas.getContext("2d");
+      if (!ctx) {
+        throw new Error("2D canvas context unavailable");
+      }
+      ctx.clearRect(0, 0, 9, 8);
+      ctx.drawImage(source, 0, 0, 9, 8);
+      const imageData = ctx.getImageData(0, 0, 9, 8);
+      const gray72 = rgbaToGrayscale9x8(imageData.data);
+      return computeDHashFromGrayscale9x8(gray72);
+    } finally {
+      if (shouldCloseBitmap && source && typeof source.close === "function") {
+        try {
+          source.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+    }
+  }
+
+  function createThumbnailHasher(options = {}) {
+    const {
+      files = [],
+      includeNonVideos = false,
+      concurrency = DHASH_DEFAULT_CONCURRENCY,
+      flushBatchSize = 5,
+      timeoutMs = DHASH_DEFAULT_TIMEOUT_MS,
+      gmRequestFn = resolveDefaultGmRequest(),
+      decodeBlobFn = decodeBlobToDHash,
+      onHashBatch = null,
+      onProgress = null,
+    } = options;
+
+    const workerLimit = Math.max(
+      1,
+      Math.min(DHASH_MAX_CONCURRENCY, Math.floor(Number(concurrency) || DHASH_DEFAULT_CONCURRENCY))
+    );
+    const safeFlushSize = Math.max(1, Math.floor(Number(flushBatchSize) || 5));
+
+    let state = "idle"; // idle | running | paused | cancelled | completed
+    let abortController = new AbortController();
+    let pauseResolvers = [];
+
+    function flushPauseWaiters() {
+      const list = pauseResolvers;
+      pauseResolvers = [];
+      for (const fn of list) fn();
+    }
+
+    function pause() {
+      if (state === "running") {
+        state = "paused";
+      }
+    }
+
+    function resume() {
+      if (state === "paused") {
+        state = "running";
+        flushPauseWaiters();
+      }
+    }
+
+    function cancel() {
+      state = "cancelled";
+      abortController.abort();
+      flushPauseWaiters();
+    }
+
+    function getState() {
+      return state;
+    }
+
+    async function waitWhilePaused() {
+      while (state === "paused") {
+        if (abortController.signal.aborted) throw makeDHashAbortError();
+        await new Promise((resolve) => {
+          pauseResolvers.push(resolve);
+        });
+      }
+      if (state === "cancelled" || abortController.signal.aborted) {
+        throw makeDHashAbortError();
+      }
+    }
+
+    async function run() {
+      abortController = new AbortController();
+      state = "running";
+
+      const list = Array.isArray(files) ? files : [];
+      const queue = [];
+      let cached = 0;
+      let skipped = 0;
+
+      for (const file of list) {
+        if (!file || typeof file !== "object" || !file.id) continue;
+        if (!includeNonVideos && !isVideoFileRecord(file)) {
+          skipped += 1;
+          continue;
+        }
+        if (normalizeDHashHex(file.dhash)) {
+          cached += 1;
+          continue;
+        }
+        if (!isValidHttpsThumbUrl(file.thumbnail_link)) {
+          skipped += 1;
+          continue;
+        }
+        queue.push(file);
+      }
+
+      const totalEligible = queue.length;
+      const totalFiles = list.length;
+      let hashed = 0;
+      let failed = 0;
+      let cursor = 0;
+      let pendingPersist = [];
+      let flushChain = Promise.resolve();
+
+      const emitProgress = () => {
+        if (typeof onProgress === "function") {
+          onProgress({
+            state,
+            totalFiles,
+            totalEligible,
+            processed: hashed + failed,
+            hashed,
+            cached,
+            skipped,
+            failed,
+            remaining: Math.max(0, totalEligible - (hashed + failed)),
+          });
+        }
+      };
+
+      const enqueuePersistFlush = (force = false) => {
+        if (!force && pendingPersist.length < safeFlushSize) return;
+        if (pendingPersist.length === 0) return;
+        const batch = pendingPersist;
+        pendingPersist = [];
+        if (typeof onHashBatch === "function") {
+          flushChain = flushChain.then(() => onHashBatch(batch)).catch(() => {});
+        }
+      };
+
+      emitProgress();
+
+      if (queue.length === 0) {
+        state = "completed";
+        emitProgress();
+        return {
+          state,
+          cancelled: false,
+          totalFiles,
+          totalEligible: 0,
+          hashed: 0,
+          cached,
+          skipped,
+          failed: 0,
+        };
+      }
+
+      async function workerLoop() {
+        while (true) {
+          try {
+            await waitWhilePaused();
+          } catch (err) {
+            if (err && err.name === "AbortError") return;
+            throw err;
+          }
+
+          const idx = cursor;
+          if (idx >= queue.length) return;
+          cursor += 1;
+          const file = queue[idx];
+
+          try {
+            const blob = await fetchThumbnailBlobViaGM({
+              url: file.thumbnail_link,
+              gmRequestFn,
+              timeoutMs,
+              signal: abortController.signal,
+            });
+            if (state === "cancelled" || abortController.signal.aborted) return;
+
+            const dhash = await decodeBlobFn(blob);
+            const clean = normalizeDHashHex(dhash);
+            if (clean) {
+              hashed += 1;
+              pendingPersist.push({ id: file.id, dhash: clean });
+              enqueuePersistFlush(false);
+            } else {
+              failed += 1;
+            }
+          } catch (err) {
+            if (err && err.name === "AbortError") {
+              return;
+            }
+            // Gracefully skip expired/404/corrupt thumbnails
+            failed += 1;
+          }
+
+          emitProgress();
+        }
+      }
+
+      const workers = Array.from({ length: Math.min(workerLimit, queue.length) }, () => workerLoop());
+      await Promise.all(workers);
+
+      // Flush any remaining computed hashes even on cancel
+      enqueuePersistFlush(true);
+      await flushChain;
+
+      if (state !== "cancelled") {
+        state = "completed";
+      }
+      emitProgress();
+
+      return {
+        state,
+        cancelled: state === "cancelled",
+        totalFiles,
+        totalEligible,
+        hashed,
+        cached,
+        skipped,
+        failed,
+      };
+    }
+
+    return {
+      run,
+      pause,
+      resume,
+      cancel,
+      getState,
+      concurrency: workerLimit,
+    };
+  }
+
+  // === MODULE: src/dedupe-folders.js ===
+  const FOLDER_OVERLAP_THRESHOLDS = {
+    strict: 0.9,
+    balanced: 0.75,
+    loose: 0.6,
+  };
+
+  /**
+   * Normalizes a folder or file path to POSIX forward slashes with a leading slash
+   * and no trailing slash (except root "/"). Returns "" for empty input.
+   */
+  function normalizeFolderPath(rawPath) {
+    if (typeof rawPath !== "string") return "";
+    let s = rawPath.trim().replace(/\\+/g, "/");
+    if (!s) return "";
+    s = s.replace(/\/+/g, "/");
+    if (!s.startsWith("/")) {
+      s = `/${s}`;
+    }
+    if (s.length > 1 && s.endsWith("/")) {
+      s = s.replace(/\/+$/g, "");
+    }
+    return s || "/";
+  }
+
+  /**
+   * Normalizes a Protected Folder prefix and explicitly rejects bare root "/"
+   * so users cannot accidentally lock their entire drive or create "//" prefixes.
+   */
+  function normalizeProtectedFolderPrefix(rawPath) {
+    const norm = normalizeFolderPath(rawPath);
+    if (!norm || norm === "/") return "";
+    return norm;
+  }
+
+  /**
+   * Extracts the normalized parent folder path from a file record or full file path.
+   */
+  function extractItemFolderPath(itemOrPath) {
+    const raw =
+      typeof itemOrPath === "string"
+        ? itemOrPath
+        : itemOrPath && typeof itemOrPath.path === "string"
+        ? itemOrPath.path
+        : "";
+    const norm = normalizeFolderPath(raw);
+    if (!norm || norm === "/") return "/";
+    const lastSlash = norm.lastIndexOf("/");
+    return lastSlash > 0 ? norm.slice(0, lastSlash) : "/";
+  }
+
+  /**
+   * Normalizes and deduplicates an array of protected folder prefixes,
+   * rejecting empty strings and bare root "/".
+   */
+  function normalizeProtectedFolders(list) {
+    const input = Array.isArray(list) ? list : typeof list === "string" ? [list] : [];
+    const seenLower = new Set();
+    const out = [];
+
+    for (const raw of input) {
+      const clean = normalizeProtectedFolderPrefix(raw);
+      if (!clean) continue;
+      const lower = clean.toLowerCase();
+      if (seenLower.has(lower)) continue;
+      seenLower.add(lower);
+      out.push(clean);
+    }
+
+    return out;
+  }
+
+  /**
+   * Path-segment-safe protected folder check:
+   * "/Fav" matches "/Fav", "/Fav/clip.mp4", and "/Fav/sub/a.mp4",
+   * but NEVER matches "/Favorites/clip.mp4". Bare "/" prefixes are ignored.
+   */
+  function isPathProtected(targetPathOrItem, protectedFolders) {
+    if (!protectedFolders) return false;
+    const prefixes = Array.isArray(protectedFolders)
+      ? protectedFolders
+      : protectedFolders instanceof Set
+      ? Array.from(protectedFolders)
+      : [];
+    if (prefixes.length === 0) return false;
+
+    const rawTarget =
+      typeof targetPathOrItem === "string"
+        ? targetPathOrItem
+        : targetPathOrItem && typeof targetPathOrItem.path === "string"
+        ? targetPathOrItem.path
+        : "";
+    const normTarget = normalizeFolderPath(rawTarget);
+    if (!normTarget) return false;
+    const targetLower = normTarget.toLowerCase();
+
+    for (const rawPrefix of prefixes) {
+      const cleanPrefix = normalizeProtectedFolderPrefix(rawPrefix);
+      if (!cleanPrefix) continue;
+      const prefixLower = cleanPrefix.toLowerCase();
+      if (targetLower === prefixLower || targetLower.startsWith(`${prefixLower}/`)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Returns true if one folder path is a strict ancestor or descendant of the other.
+   * Equal paths (e.g. two distinct sibling folders with the same display name) return false.
+   */
+  function isAncestorOrDescendantFolder(pathA, pathB) {
+    const a = normalizeFolderPath(pathA).toLowerCase();
+    const b = normalizeFolderPath(pathB).toLowerCase();
+    if (!a || !b || a === b) return false;
+    if (a === "/" || b === "/") return true;
+    return b.startsWith(`${a}/`) || a.startsWith(`${b}/`);
+  }
+
+  function isFolderFileInQuarantine(file, quarantinePrefixLower, excludedParentSet) {
+    if (file.parent_id && excludedParentSet.has(file.parent_id)) {
+      return true;
+    }
+    if (quarantinePrefixLower && typeof file.path === "string") {
+      const lowerPath = normalizeFolderPath(file.path).toLowerCase();
+      if (
+        lowerPath === quarantinePrefixLower.slice(0, -1) ||
+        lowerPath.startsWith(quarantinePrefixLower)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Folder-Level Duplicate Detection:
+   * Groups non-trashed, non-quarantined files by folder (parent_id + folder path),
+   * skips folders with < 2 non-empty hashed files, excludes ancestor-descendant pairs,
+   * and computes Jaccard + Containment similarity over unique child GCID hash sets.
+   */
+  function detectFolderDuplicates(
+    files,
+    {
+      preset = "balanced",
+      threshold = null,
+      quarantineFolderName = "_Duplicates_Review",
+      excludeParentIds = [],
+    } = {}
+  ) {
+    const activeThreshold =
+      typeof threshold === "number" && Number.isFinite(threshold) && threshold > 0 && threshold <= 1
+        ? threshold
+        : FOLDER_OVERLAP_THRESHOLDS[preset] ?? FOLDER_OVERLAP_THRESHOLDS.balanced;
+
+    const cleanQuarantineName = String(quarantineFolderName || "_Duplicates_Review")
+      .trim()
+      .replace(/^\/+|\/+$/g, "")
+      .toLowerCase();
+    const quarantinePrefixLower = cleanQuarantineName ? `/${cleanQuarantineName}/` : "";
+    const excludedParentSet = new Set(
+      (Array.isArray(excludeParentIds) ? excludeParentIds : [])
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter(Boolean)
+    );
+
+    const folderMap = new Map();
+
+    for (const file of Array.isArray(files) ? files : []) {
+      if (!file || typeof file !== "object" || typeof file.id !== "string" || !file.id) continue;
+      if (file.trashed === true) continue;
+      if (isFolderFileInQuarantine(file, quarantinePrefixLower, excludedParentSet)) continue;
+
+      const parentId = typeof file.parent_id === "string" ? file.parent_id.trim() : "";
+      const folderPath = extractItemFolderPath(file);
+      const folderKey = `${parentId}::${folderPath}`;
+
+      let entry = folderMap.get(folderKey);
+      if (!entry) {
+        entry = {
+          key: folderKey,
+          parentId,
+          path: folderPath,
+          files: [],
+          hashedFiles: [],
+          hashSet: new Set(),
+          filesByHash: new Map(),
+          totalBytes: 0,
+        };
+        folderMap.set(folderKey, entry);
+      }
+
+      const sz = Math.max(0, Number(file.size) || 0);
+      entry.files.push(file);
+      entry.totalBytes += sz;
+
+      const hash = typeof file.hash === "string" ? file.hash.trim().toLowerCase() : "";
+      if (hash) {
+        entry.hashedFiles.push(file);
+        entry.hashSet.add(hash);
+        let list = entry.filesByHash.get(hash);
+        if (!list) {
+          list = [];
+          entry.filesByHash.set(hash, list);
+        }
+        list.push(file);
+      }
+    }
+
+    // Keep only folders with >= 2 non-empty hashed files
+    const eligibleFolders = [];
+    for (const entry of folderMap.values()) {
+      if (entry.hashedFiles.length >= 2 && entry.hashSet.size > 0) {
+        eligibleFolders.push(entry);
+      }
+    }
+
+    if (eligibleFolders.length < 2) return [];
+
+    // Deterministic ordering for reproducible pair keys
+    eligibleFolders.sort((a, b) => a.path.localeCompare(b.path) || a.parentId.localeCompare(b.parentId));
+
+    // Inverted index: hash -> folder indices sharing that hash
+    const hashToFolders = new Map();
+    for (let i = 0; i < eligibleFolders.length; i += 1) {
+      for (const h of eligibleFolders[i].hashSet) {
+        let list = hashToFolders.get(h);
+        if (!list) {
+          list = [];
+          hashToFolders.set(h, list);
+        }
+        list.push(i);
+      }
+    }
+
+    // Collect candidate pairs that share at least 1 hash
+    const pairIntersection = new Map();
+    const folderCount = eligibleFolders.length;
+    for (const indices of hashToFolders.values()) {
+      if (indices.length < 2) continue;
+      for (let a = 0; a < indices.length; a += 1) {
+        const i = indices[a];
+        for (let b = a + 1; b < indices.length; b += 1) {
+          const j = indices[b];
+          const pairCode = i * folderCount + j;
+          pairIntersection.set(pairCode, (pairIntersection.get(pairCode) || 0) + 1);
+        }
+      }
+    }
+
+    const results = [];
+    for (const [pairCode, intersectionCount] of pairIntersection.entries()) {
+      const i = Math.floor(pairCode / folderCount);
+      const j = pairCode % folderCount;
+      const f1 = eligibleFolders[i];
+      const f2 = eligibleFolders[j];
+
+      // Never flag a parent folder and its own subfolder as duplicate folders
+      if (isAncestorOrDescendantFolder(f1.path, f2.path)) continue;
+
+      const size1 = f1.hashSet.size;
+      const size2 = f2.hashSet.size;
+      const unionCount = size1 + size2 - intersectionCount;
+      const minSize = Math.min(size1, size2);
+      if (unionCount <= 0 || minSize <= 0) continue;
+
+      const jaccard = intersectionCount / unionCount;
+      const containment = intersectionCount / minSize;
+      const score = Math.max(jaccard, containment);
+
+      if (score + 1e-9 < activeThreshold) continue;
+
+      // Order Folder A as primary/larger reference, Folder B as subset/redundant target
+      let primary = f1;
+      let secondary = f2;
+      const f2ShouldBePrimary =
+        f2.hashSet.size > f1.hashSet.size ||
+        (f2.hashSet.size === f1.hashSet.size && f2.totalBytes > f1.totalBytes) ||
+        (f2.hashSet.size === f1.hashSet.size &&
+          f2.totalBytes === f1.totalBytes &&
+          f2.path.length < f1.path.length);
+      if (f2ShouldBePrimary) {
+        primary = f2;
+        secondary = f1;
+      }
+
+      const sharedHashes = [];
+      const sharedFilesA = [];
+      const sharedFilesB = [];
+      let recoverableBytes = 0;
+
+      const smallerHashSet = primary.hashSet.size <= secondary.hashSet.size ? primary.hashSet : secondary.hashSet;
+      const largerHashSet = smallerHashSet === primary.hashSet ? secondary.hashSet : primary.hashSet;
+
+      for (const h of smallerHashSet) {
+        if (!largerHashSet.has(h)) continue;
+        sharedHashes.push(h);
+        const listA = primary.filesByHash.get(h) || [];
+        const listB = secondary.filesByHash.get(h) || [];
+        for (const item of listA) sharedFilesA.push(item);
+        for (const item of listB) {
+          sharedFilesB.push(item);
+          recoverableBytes += Math.max(0, Number(item.size) || 0);
+        }
+      }
+
+      sharedHashes.sort();
+      const sortBySizeDesc = (a, b) =>
+        (Number(b.size) || 0) - (Number(a.size) || 0) || String(a.id).localeCompare(String(b.id));
+      sharedFilesA.sort(sortBySizeDesc);
+      sharedFilesB.sort(sortBySizeDesc);
+
+      results.push({
+        key: `folder:${primary.key}::${secondary.key}`,
+        tier: "folders",
+        label: `${primary.path} ↔ ${secondary.path}`,
+        folderA: {
+          key: primary.key,
+          parentId: primary.parentId,
+          path: primary.path,
+          fileCount: primary.files.length,
+          hashedFileCount: primary.hashedFiles.length,
+          uniqueHashCount: primary.hashSet.size,
+          totalBytes: primary.totalBytes,
+        },
+        folderB: {
+          key: secondary.key,
+          parentId: secondary.parentId,
+          path: secondary.path,
+          fileCount: secondary.files.length,
+          hashedFileCount: secondary.hashedFiles.length,
+          uniqueHashCount: secondary.hashSet.size,
+          totalBytes: secondary.totalBytes,
+        },
+        sharedHashCount: intersectionCount,
+        sharedHashes,
+        sharedFilesA,
+        sharedFilesB,
+        jaccard,
+        containment,
+        score,
+        count: sharedFilesB.length,
+        recoverableBytes,
+      });
+    }
+
+    results.sort(
+      (a, b) =>
+        b.recoverableBytes - a.recoverableBytes ||
+        b.score - a.score ||
+        b.sharedHashCount - a.sharedHashCount ||
+        a.key.localeCompare(b.key)
+    );
+
+    return results;
+  }
+
+  // === MODULE: src/dedupe-engine.js ===
+  const DEFAULT_GROUP_PAGE_SIZE = 40;
+
+  const DEDUPE_PRESETS = {
+    strict: {
+      id: "strict",
+      label: "Strict",
+      dhashThreshold: DHASH_PRESET_THRESHOLDS.strict,
+      folderOverlapThreshold: FOLDER_OVERLAP_THRESHOLDS.strict,
+      durationToleranceSec: 1,
+      minDurationSizeRatio: 0.15,
+      nameTokenOverlap: 0.9,
+      nameSimilarity: 0.92,
+    },
+    balanced: {
+      id: "balanced",
+      label: "Balanced",
+      dhashThreshold: DHASH_PRESET_THRESHOLDS.balanced,
+      folderOverlapThreshold: FOLDER_OVERLAP_THRESHOLDS.balanced,
+      durationToleranceSec: 2,
+      minDurationSizeRatio: 0.05,
+      nameTokenOverlap: 0.75,
+      nameSimilarity: 0.82,
+    },
+    loose: {
+      id: "loose",
+      label: "Loose",
+      dhashThreshold: DHASH_PRESET_THRESHOLDS.loose,
+      folderOverlapThreshold: FOLDER_OVERLAP_THRESHOLDS.loose,
+      durationToleranceSec: 3,
+      minDurationSizeRatio: 0,
+      nameTokenOverlap: 0.6,
+      nameSimilarity: 0.72,
+    },
+  };
+
+  const ENGINE_KNOWN_EXTENSIONS = new Set([
+    "mp4",
+    "mkv",
+    "avi",
+    "mov",
+    "wmv",
+    "flv",
+    "webm",
+    "m4v",
+    "mpg",
+    "mpeg",
+    "ts",
+    "m2ts",
+    "3gp",
+    "rmvb",
+    "rm",
+    "vob",
+    "ogv",
+    "iso",
+    "zip",
+    "rar",
+    "7z",
+    "jpg",
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+    "mp3",
+    "flac",
+    "aac",
+    "wav",
+    "pdf",
+  ]);
+
+  const ENGINE_NOISE_TOKENS = new Set([
+    "2160p",
+    "1440p",
+    "1080p",
+    "720p",
+    "540p",
+    "480p",
+    "360p",
+    "4k",
+    "8k",
+    "uhd",
+    "fhd",
+    "hd",
+    "sd",
+    "x264",
+    "x265",
+    "h264",
+    "h265",
+    "hevc",
+    "avc",
+    "av1",
+    "vp9",
+    "10bit",
+    "8bit",
+    "hdr",
+    "hdr10",
+    "webdl",
+    "webrip",
+    "bluray",
+    "bdrip",
+    "hdrip",
+    "dvdrip",
+    "remux",
+    "aac",
+    "ac3",
+    "dts",
+    "copy",
+  ]);
+
+  const ENGINE_SEQ_PREFIXES = new Set([
+    "ep",
+    "episode",
+    "e",
+    "part",
+    "pt",
+    "cd",
+    "disc",
+    "disk",
+    "vol",
+    "volume",
+    "ch",
+    "chapter",
+    "season",
+  ]);
+
+  function normalizeDurationSeconds(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    // PikPak video_media_metadata may occasionally report duration_millis (> 86400s = 24h)
+    return num > 86400 ? num / 1000 : num;
+  }
+
+  function normalizeMediaName(rawName) {
+    if (typeof rawName !== "string") return "";
+    let s = rawName.trim().toLowerCase();
+    if (!s) return "";
+
+    // Strip known file extension
+    const lastDot = s.lastIndexOf(".");
+    if (lastDot > 0 && lastDot < s.length - 1) {
+      const ext = s.slice(lastDot + 1);
+      if (ENGINE_KNOWN_EXTENSIONS.has(ext) || /^[a-z0-9]{2,4}$/.test(ext)) {
+        s = s.slice(0, lastDot);
+      }
+    }
+
+    // Strip Telegram/release bracket tags like [1080p], [ChannelName], and @handles
+    s = s.replace(/\[[^\]]*\]/g, " ");
+    s = s.replace(/(?:^|[\s._-])@[a-z0-9_.-]+/gi, " ");
+
+    // Strip trailing or parenthesized copy suffixes: (1), (2), (copy), - copy, copy of
+    s = s.replace(/\(\s*(?:\d+|copy(?:\s*\d*)?)\s*\)/gi, " ");
+    s = s.replace(/\bcopy\s+of\b/gi, " ");
+    s = s.replace(/(?:[\s._-]+copy(?:\s*\d*)?)+$/gi, " ");
+
+    // Strip compound codec/source tags before punctuation normalization
+    s = s.replace(/\b(?:h\.?264|h\.?265|web-?dl|web-?rip|blu-?ray)\b/gi, " ");
+
+    // Replace separators and punctuation with spaces
+    s = s.replace(/[^a-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g, " ");
+
+    // Filter out resolution/codec/copy noise tokens
+    const tokens = s
+      .trim()
+      .split(/\s+/)
+      .filter((tok) => tok && !ENGINE_NOISE_TOKENS.has(tok));
+
+    return tokens.join(" ");
+  }
+
+  function tokenizeNormalizedName(normalized) {
+    if (!normalized) return [];
+    return normalized.split(" ").filter(Boolean);
+  }
+
+  /**
+   * Extract normalized episode/sequence/number signature from a normalized name.
+   * Returns "" if no sequence/number tokens exist, or a canonical key like "s1e2" or "part1".
+   */
+  function extractSequenceSignature(normalized) {
+    const tokens = tokenizeNormalizedName(normalized);
+    if (tokens.length === 0) return "";
+    const seq = [];
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+
+      // S01E02 or 1x02
+      let m = /^s0*(\d+)e0*(\d+)$/i.exec(tok) || /^0*(\d+)x0*(\d+)$/i.exec(tok);
+      if (m) {
+        seq.push(`s${parseInt(m[1], 10)}e${parseInt(m[2], 10)}`);
+        continue;
+      }
+
+      // Combined prefix + number: ep03, e04, part2, pt1, cd1, disc2, vol3, ch01
+      m = /^(episode|ep|e|part|pt|cd|disc|disk|volume|vol|chapter|ch|season)0*(\d+)$/i.exec(tok);
+      if (m) {
+        const p = m[1].toLowerCase();
+        const canonicalPrefix =
+          p === "episode" || p === "ep" || p === "e"
+            ? "e"
+            : p === "part" || p === "pt"
+            ? "part"
+            : p === "disc" || p === "disk"
+            ? "disc"
+            : p === "volume" || p === "vol"
+            ? "vol"
+            : p === "chapter" || p === "ch"
+            ? "ch"
+            : p;
+        seq.push(`${canonicalPrefix}${parseInt(m[2], 10)}`);
+        continue;
+      }
+
+      // Spaced prefix + number: "part 2", "ep 03", "cd 1"
+      if (ENGINE_SEQ_PREFIXES.has(tok) && i + 1 < tokens.length && /^\d+$/.test(tokens[i + 1])) {
+        const canonicalPrefix =
+          tok === "episode" || tok === "ep" || tok === "e"
+            ? "e"
+            : tok === "part" || tok === "pt"
+            ? "part"
+            : tok === "disc" || tok === "disk"
+            ? "disc"
+            : tok === "volume" || tok === "vol"
+            ? "vol"
+            : tok === "chapter" || tok === "ch"
+            ? "ch"
+            : tok;
+        seq.push(`${canonicalPrefix}${parseInt(tokens[i + 1], 10)}`);
+        i += 1;
+        continue;
+      }
+
+      // Standalone number token
+      if (/^\d+$/.test(tok)) {
+        seq.push(`n${parseInt(tok, 10)}`);
+      }
+    }
+
+    return seq.join("|");
+  }
+
+  function computeTokenOverlap(tokensA, tokensB) {
+    if (!tokensA.length || !tokensB.length) return 0;
+    const setA = new Set(tokensA);
+    const setB = new Set(tokensB);
+    let intersection = 0;
+    for (const tok of setA) {
+      if (setB.has(tok)) intersection += 1;
+    }
+    const union = setA.size + setB.size - intersection;
+    return union > 0 ? intersection / union : 0;
+  }
+
+  function computeLevenshteinDistance(a, b, maxAllowed = Infinity) {
+    if (a === b) return 0;
+    const lenA = a.length;
+    const lenB = b.length;
+    if (Math.abs(lenA - lenB) > maxAllowed) return maxAllowed + 1;
+    if (lenA === 0) return lenB;
+    if (lenB === 0) return lenA;
+
+    // Ensure b is the shorter string for lower memory usage
+    let s1 = a;
+    let s2 = b;
+    if (lenA < lenB) {
+      s1 = b;
+      s2 = a;
+    }
+
+    const n = s1.length;
+    const m = s2.length;
+    let prev = new Array(m + 1);
+    let curr = new Array(m + 1);
+    for (let j = 0; j <= m; j += 1) prev[j] = j;
+
+    for (let i = 1; i <= n; i += 1) {
+      curr[0] = i;
+      let rowMin = curr[0];
+      const ch1 = s1.charCodeAt(i - 1);
+      for (let j = 1; j <= m; j += 1) {
+        const cost = ch1 === s2.charCodeAt(j - 1) ? 0 : 1;
+        const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+        curr[j] = val;
+        if (val < rowMin) rowMin = val;
+      }
+      if (rowMin > maxAllowed) return maxAllowed + 1;
+      const tmp = prev;
+      prev = curr;
+      curr = tmp;
+    }
+
+    return prev[m];
+  }
+
+  function computeNameSimilarity(normA, normB, minThreshold = 0) {
+    if (!normA || !normB) return 0;
+    if (normA === normB) return 1;
+    const maxLen = Math.max(normA.length, normB.length);
+    const minLen = Math.min(normA.length, normB.length);
+    if (maxLen === 0) return 0;
+
+    // Length-ratio pruning: max possible Levenshtein similarity is minLen / maxLen
+    if (minLen / maxLen < minThreshold) return 0;
+
+    const maxAllowedDist =
+      minThreshold > 0 ? Math.floor(maxLen * (1 - minThreshold) + 1e-9) : Infinity;
+    const dist = computeLevenshteinDistance(normA, normB, maxAllowedDist);
+    if (dist > maxAllowedDist) return 0;
+    return 1 - dist / maxLen;
+  }
+
+  function areNameEntriesCompatible(a, b, activePreset) {
+    // Episode/sequence guard: reject when both contain sequence/number tokens that differ
+    if (a.seqKey && b.seqKey && a.seqKey !== b.seqKey) {
+      return false;
+    }
+
+    if (a.norm === b.norm) return true;
+
+    // Quick token overlap check
+    const minTokens = Math.min(a.tokenSet.size, b.tokenSet.size);
+    const maxTokens = Math.max(a.tokenSet.size, b.tokenSet.size);
+    if (maxTokens > 0 && minTokens / maxTokens >= activePreset.nameTokenOverlap) {
+      const overlap = computeTokenOverlap(a.tokens, b.tokens);
+      if (overlap >= activePreset.nameTokenOverlap) return true;
+    }
+
+    // Prune Levenshtein when length ratio cannot reach threshold
+    const minLen = Math.min(a.norm.length, b.norm.length);
+    const maxLen = Math.max(a.norm.length, b.norm.length);
+    if (maxLen === 0 || minLen / maxLen < activePreset.nameSimilarity) {
+      return false;
+    }
+
+    const sim = computeNameSimilarity(a.norm, b.norm, activePreset.nameSimilarity);
+    return sim >= activePreset.nameSimilarity;
+  }
+
+  function isFileInQuarantine(file, quarantinePrefixLower, excludedParentSet) {
+    if (file.parent_id && excludedParentSet.has(file.parent_id)) {
+      return true;
+    }
+    if (quarantinePrefixLower && typeof file.path === "string") {
+      const lowerPath = file.path.trim().toLowerCase();
+      if (
+        lowerPath.startsWith(quarantinePrefixLower) ||
+        lowerPath === quarantinePrefixLower.slice(0, -1)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function buildEngineGroup(key, tier, label, items) {
+    const sorted = items.slice().sort((a, b) => {
+      const sizeDiff = (Number(b.size) || 0) - (Number(a.size) || 0);
+      if (sizeDiff !== 0) return sizeDiff;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+    let totalBytes = 0;
+    let maxBytes = 0;
+    for (const item of sorted) {
+      const sz = Math.max(0, Number(item.size) || 0);
+      totalBytes += sz;
+      if (sz > maxBytes) maxBytes = sz;
+    }
+
+    return {
+      key,
+      tier,
+      label,
+      items: sorted,
+      count: sorted.length,
+      totalBytes,
+      recoverableBytes: Math.max(0, totalBytes - maxBytes),
+    };
+  }
+
+  function formatByteSize(bytes) {
+    const num = Number(bytes);
+    if (!Number.isFinite(num) || num <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let value = num;
+    let idx = 0;
+    while (value >= 1024 && idx < units.length - 1) {
+      value /= 1024;
+      idx += 1;
+    }
+    const decimals = idx === 0 ? 0 : idx >= 3 ? 2 : 1;
+    return `${value.toFixed(decimals)} ${units[idx]}`;
+  }
+
+  function formatDurationLabel(durationVal) {
+    const sec = normalizeDurationSeconds(durationVal);
+    if (sec === null) return "--";
+    const total = Math.round(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (v) => String(v).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function computeDeduplicatedRecoverableBytes(groups, { protectedFolders = [] } = {}) {
+    const recoverableById = new Map();
+
+    for (const group of Array.isArray(groups) ? groups : []) {
+      const items = Array.isArray(group && group.items) ? group.items : [];
+      if (items.length < 2) continue;
+
+      const sorted = items.slice().sort((a, b) => {
+        const aProt = isPathProtected(a, protectedFolders) ? 1 : 0;
+        const bProt = isPathProtected(b, protectedFolders) ? 1 : 0;
+        if (aProt !== bProt) return bProt - aProt;
+        const sizeDiff = (Number(b.size) || 0) - (Number(a.size) || 0);
+        if (sizeDiff !== 0) return sizeDiff;
+        return String(a.id || "").localeCompare(String(b.id || ""));
+      });
+
+      for (let i = 1; i < sorted.length; i += 1) {
+        const item = sorted[i];
+        if (!item || !item.id) continue;
+        if (isPathProtected(item, protectedFolders)) continue;
+        if (!recoverableById.has(item.id)) {
+          recoverableById.set(item.id, Math.max(0, Number(item.size) || 0));
+        }
+      }
+    }
+
+    let total = 0;
+    for (const bytes of recoverableById.values()) {
+      total += bytes;
+    }
+    return total;
+  }
+
+  function sliceGroupWindow(groups, { page = 1, pageSize = DEFAULT_GROUP_PAGE_SIZE } = {}) {
+    const list = Array.isArray(groups) ? groups : [];
+    const totalItems = list.length;
+    const parsedSize = Math.floor(Number(pageSize));
+    const safePageSize =
+      Number.isFinite(parsedSize) && parsedSize >= 1 ? parsedSize : DEFAULT_GROUP_PAGE_SIZE;
+    const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
+    const parsedPage = Math.floor(Number(page));
+    const safePage = Number.isFinite(parsedPage)
+      ? Math.min(totalPages, Math.max(1, parsedPage))
+      : 1;
+    const startIndex = totalItems === 0 ? 0 : (safePage - 1) * safePageSize;
+    const endIndex = Math.min(totalItems, startIndex + safePageSize);
+
+    return {
+      items: list.slice(startIndex, endIndex),
+      page: safePage,
+      pageSize: safePageSize,
+      totalItems,
+      totalPages,
+      startIndex,
+      endIndex,
+      hasPrev: safePage > 1,
+      hasNext: safePage < totalPages,
+    };
+  }
+
+  function detectDuplicateGroups(
+    files,
+    {
+      preset = "balanced",
+      quarantineFolderName = "_Duplicates_Review",
+      excludeParentIds = [],
+      dhashThreshold = null,
+      visualDurationGuard = true,
+      folderOverlapThreshold = null,
+      protectedFolders = [],
+    } = {}
+  ) {
+    const activePreset = DEDUPE_PRESETS[preset] || DEDUPE_PRESETS.balanced;
+    const cleanQuarantineName = String(quarantineFolderName || "_Duplicates_Review")
+      .trim()
+      .replace(/^\/+|\/+$/g, "")
+      .toLowerCase();
+    const quarantinePrefixLower = cleanQuarantineName ? `/${cleanQuarantineName}/` : "";
+    const excludedParentSet = new Set(
+      (Array.isArray(excludeParentIds) ? excludeParentIds : [])
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter(Boolean)
+    );
+
+    const validFiles = Array.isArray(files)
+      ? files.filter(
+          (f) =>
+            f &&
+            typeof f === "object" &&
+            typeof f.id === "string" &&
+            f.id &&
+            !isFileInQuarantine(f, quarantinePrefixLower, excludedParentSet)
+        )
+      : [];
+
+    // === TIER 1: EXACT (non-empty GCID hash + exact size) ===
+    const exactBuckets = new Map();
+    for (const file of validFiles) {
+      const hash = typeof file.hash === "string" ? file.hash.trim().toLowerCase() : "";
+      const size = Number(file.size);
+      if (!hash || !Number.isFinite(size) || size < 0) continue;
+      const key = `${hash}::${Math.floor(size)}`;
+      let list = exactBuckets.get(key);
+      if (!list) {
+        list = [];
+        exactBuckets.set(key, list);
+      }
+      list.push(file);
+    }
+
+    const exactGroups = [];
+    const collapsedCloneIds = new Set();
+
+    for (const [bucketKey, items] of exactBuckets.entries()) {
+      if (items.length < 2) continue;
+      const shortHash = items[0].hash.slice(0, 10);
+      const group = buildEngineGroup(
+        `exact:${bucketKey}`,
+        "exact",
+        `Exact GCID ${shortHash} (${formatByteSize(items[0].size)})`,
+        items
+      );
+      exactGroups.push(group);
+      // Keep only 1 canonical representative (group.items[0]) for Tiers 3 & 4
+      for (let i = 1; i < group.items.length; i += 1) {
+        collapsedCloneIds.add(group.items[i].id);
+      }
+    }
+
+    const fuzzyCandidates = validFiles.filter((f) => !collapsedCloneIds.has(f.id));
+
+    // === TIER 2: VISUAL THUMBNAIL dHash (anchor clustering + duration guard) ===
+    const visualGroups = groupVisualDuplicates(fuzzyCandidates, {
+      preset: activePreset.id,
+      maxDistance: dhashThreshold,
+      durationGuard: visualDurationGuard,
+      preFiltered: true,
+    });
+
+    // === TIER 3: DURATION (bounded-span grouping, no transitive chaining, size-ratio sanity) ===
+    const durationEntries = [];
+    for (const file of fuzzyCandidates) {
+      const sec = normalizeDurationSeconds(file.duration);
+      if (sec !== null && sec > 0) {
+        durationEntries.push({ file, sec, size: Math.max(0, Number(file.size) || 0) });
+      }
+    }
+    durationEntries.sort((a, b) => a.sec - b.sec || a.file.id.localeCompare(b.file.id));
+
+    const durUsed = new Uint8Array(durationEntries.length);
+    const tol = activePreset.durationToleranceSec;
+    const minRatio = activePreset.minDurationSizeRatio || 0;
+    const durationGroups = [];
+
+    for (let i = 0; i < durationEntries.length; i += 1) {
+      if (durUsed[i]) continue;
+      const anchor = durationEntries[i];
+      const cluster = [anchor];
+      const clusterIndices = [i];
+      let minPosSize = anchor.size > 0 ? anchor.size : Infinity;
+      let maxPosSize = anchor.size > 0 ? anchor.size : 0;
+
+      for (let j = i + 1; j < durationEntries.length; j += 1) {
+        if (durUsed[j]) continue;
+        const cand = durationEntries[j];
+        if (cand.sec - anchor.sec > tol + 1e-9) break;
+
+        if (minRatio > 0 && cand.size > 0 && maxPosSize > 0) {
+          const nextMin = Math.min(minPosSize, cand.size);
+          const nextMax = Math.max(maxPosSize, cand.size);
+          if (nextMin / nextMax < minRatio) continue;
+        }
+
+        cluster.push(cand);
+        clusterIndices.push(j);
+        if (cand.size > 0) {
+          if (cand.size < minPosSize) minPosSize = cand.size;
+          if (cand.size > maxPosSize) maxPosSize = cand.size;
+        }
+      }
+
+      if (cluster.length >= 2) {
+        for (const idx of clusterIndices) durUsed[idx] = 1;
+        const items = cluster.map((e) => e.file);
+        const minSec = cluster[0].sec;
+        const maxSec = cluster[cluster.length - 1].sec;
+        const keyIds = items
+          .map((f) => f.id)
+          .sort()
+          .slice(0, 3)
+          .join("_");
+        const durLabel =
+          Math.round(minSec) === Math.round(maxSec)
+            ? `Duration ~${formatDurationLabel(minSec)} (±${tol}s)`
+            : `Duration ${formatDurationLabel(minSec)}–${formatDurationLabel(maxSec)} (±${tol}s)`;
+        durationGroups.push(
+          buildEngineGroup(`duration:${Math.round(minSec)}:${keyIds}`, "duration", durLabel, items)
+        );
+      }
+    }
+
+    // === TIER 4: NORMALIZED NAME (anchor clustering + episode guard + sorted window) ===
+    const nameEntries = [];
+    for (const file of fuzzyCandidates) {
+      const norm = normalizeMediaName(file.name);
+      if (norm.length < 3 || /^\d+$/.test(norm)) continue;
+      const tokens = tokenizeNormalizedName(norm);
+      nameEntries.push({
+        file,
+        norm,
+        tokens,
+        tokenSet: new Set(tokens),
+        seqKey: extractSequenceSignature(norm),
+      });
+    }
+
+    // Sort lexicographically by normalized name so local window catches common-word titles
+    nameEntries.sort((a, b) => a.norm.localeCompare(b.norm) || a.file.id.localeCompare(b.file.id));
+
+    const tokenToIndices = new Map();
+    const exactNormMap = new Map();
+    const prefixBuckets = new Map();
+
+    for (let idx = 0; idx < nameEntries.length; idx += 1) {
+      const entry = nameEntries[idx];
+      let normList = exactNormMap.get(entry.norm);
+      if (!normList) {
+        normList = [];
+        exactNormMap.set(entry.norm, normList);
+      }
+      normList.push(idx);
+
+      for (const tok of entry.tokenSet) {
+        let idxList = tokenToIndices.get(tok);
+        if (!idxList) {
+          idxList = [];
+          tokenToIndices.set(tok, idxList);
+        }
+        idxList.push(idx);
+      }
+
+      const prefix = entry.norm.slice(0, 3);
+      if (prefix.length >= 3) {
+        let pList = prefixBuckets.get(prefix);
+        if (!pList) {
+          pList = [];
+          prefixBuckets.set(prefix, pList);
+        }
+        pList.push(idx);
+      }
+    }
+
+    const MAX_BUCKET_FANOUT = 400;
+    const SORTED_WINDOW = 12;
+    const nameAssigned = new Uint8Array(nameEntries.length);
+    const nameGroups = [];
+
+    for (let i = 0; i < nameEntries.length; i += 1) {
+      if (nameAssigned[i]) continue;
+      const anchor = nameEntries[i];
+      const candidateIndices = new Set();
+
+      // 1. Exact normalized-name bucket
+      const sameNorm = exactNormMap.get(anchor.norm);
+      if (sameNorm && sameNorm.length > 1) {
+        for (const j of sameNorm) {
+          if (j > i && !nameAssigned[j]) candidateIndices.add(j);
+        }
+      }
+
+      // 2. Sorted lexicographical local window (eliminates MAX_BUCKET_FANOUT blind spot)
+      const windowEnd = Math.min(nameEntries.length, i + 1 + SORTED_WINDOW);
+      for (let j = i + 1; j < windowEnd; j += 1) {
+        if (!nameAssigned[j]) candidateIndices.add(j);
+      }
+
+      // 3. Rare token buckets
+      for (const tok of anchor.tokenSet) {
+        const list = tokenToIndices.get(tok);
+        if (!list || list.length < 2 || list.length > MAX_BUCKET_FANOUT) continue;
+        for (const j of list) {
+          if (j > i && !nameAssigned[j]) candidateIndices.add(j);
+        }
+      }
+
+      // 4. Prefix buckets (for single-token typos)
+      const prefix = anchor.norm.slice(0, 3);
+      const pList = prefixBuckets.get(prefix);
+      if (pList && pList.length >= 2 && pList.length <= MAX_BUCKET_FANOUT) {
+        for (const j of pList) {
+          if (j > i && !nameAssigned[j]) candidateIndices.add(j);
+        }
+      }
+
+      if (candidateIndices.size === 0) continue;
+
+      // Anchor-only matching: every member must directly match the anchor (no A->B->C drift)
+      const matchedIndices = [i];
+      for (const j of candidateIndices) {
+        if (areNameEntriesCompatible(anchor, nameEntries[j], activePreset)) {
+          matchedIndices.push(j);
+        }
+      }
+
+      if (matchedIndices.length >= 2) {
+        for (const idx of matchedIndices) nameAssigned[idx] = 1;
+        const items = matchedIndices.map((idx) => nameEntries[idx].file);
+        const keyIds = items
+          .map((f) => f.id)
+          .sort()
+          .slice(0, 3)
+          .join("_");
+        nameGroups.push(
+          buildEngineGroup(
+            `name:${anchor.norm.slice(0, 32)}:${keyIds}`,
+            "name",
+            `Name "${anchor.norm}"`,
+            items
+          )
+        );
+      }
+    }
+
+    const sortGroupsDesc = (a, b) =>
+      b.recoverableBytes - a.recoverableBytes || b.count - a.count || a.key.localeCompare(b.key);
+
+    exactGroups.sort(sortGroupsDesc);
+    visualGroups.sort(sortGroupsDesc);
+    durationGroups.sort(sortGroupsDesc);
+    nameGroups.sort(sortGroupsDesc);
+
+    const groups = [...exactGroups, ...visualGroups, ...durationGroups, ...nameGroups];
+    const folderGroups = detectFolderDuplicates(validFiles, {
+      preset: activePreset.id,
+      threshold: folderOverlapThreshold,
+      quarantineFolderName,
+      excludeParentIds,
+    });
+
+    return {
+      preset: activePreset.id,
+      groups,
+      folderGroups,
+      byTier: {
+        exact: exactGroups,
+        visual: visualGroups,
+        duration: durationGroups,
+        name: nameGroups,
+        folders: folderGroups,
+      },
+      stats: {
+        totalFiles: validFiles.length,
+        totalGroups: groups.length,
+        exactGroups: exactGroups.length,
+        visualGroups: visualGroups.length,
+        durationGroups: durationGroups.length,
+        nameGroups: nameGroups.length,
+        folderGroups: folderGroups.length,
+        recoverableBytes: computeDeduplicatedRecoverableBytes(groups, { protectedFolders }),
+      },
+    };
+  }
+
+  function sortDuplicateItems(items, sortBy = "size") {
+    const list = Array.isArray(items) ? items.slice() : [];
+    return list.sort((a, b) => {
+      if (sortBy === "date") {
+        const ta = Date.parse(a.created_time || "") || 0;
+        const tb = Date.parse(b.created_time || "") || 0;
+        if (ta !== tb) return ta - tb;
+      } else if (sortBy === "path") {
+        const cmp = String(a.path || "").localeCompare(String(b.path || ""));
+        if (cmp !== 0) return cmp;
+      } else if (sortBy === "name") {
+        const cmp = String(a.name || "").localeCompare(String(b.name || ""));
+        if (cmp !== 0) return cmp;
+      } else {
+        const sizeDiff = (Number(b.size) || 0) - (Number(a.size) || 0);
+        if (sizeDiff !== 0) return sizeDiff;
+      }
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+  }
+
+  function filterDuplicateGroups(
+    groups,
+    { tier = "all", keyword = "", minSizeBytes = 0, folderQuery = "" } = {}
+  ) {
+    const kw = String(keyword || "").trim().toLowerCase();
+    const folder = String(folderQuery || "").trim().toLowerCase();
+    const minBytes = Math.max(0, Number(minSizeBytes) || 0);
+
+    return (Array.isArray(groups) ? groups : []).filter((group) => {
+      if (tier && tier !== "all" && group.tier !== tier) return false;
+
+      if (minBytes > 0) {
+        const hasLargeEnough = group.items.some((item) => (Number(item.size) || 0) >= minBytes);
+        if (!hasLargeEnough) return false;
+      }
+
+      if (kw) {
+        const matchedKw =
+          String(group.label || "").toLowerCase().includes(kw) ||
+          group.items.some(
+            (item) =>
+              String(item.name || "").toLowerCase().includes(kw) ||
+              String(item.path || "").toLowerCase().includes(kw) ||
+              String(item.hash || "").toLowerCase().includes(kw)
+          );
+        if (!matchedKw) return false;
+      }
+
+      if (folder) {
+        const matchedFolder = group.items.some((item) =>
+          String(item.path || "").toLowerCase().includes(folder)
+        );
+        if (!matchedFolder) return false;
+      }
+
+      return true;
+    });
+  }
+
+  function filterFolderGroups(
+    folderGroups,
+    { keyword = "", minSizeBytes = 0, folderQuery = "" } = {}
+  ) {
+    const kw = String(keyword || "").trim().toLowerCase();
+    const folder = String(folderQuery || "").trim().toLowerCase();
+    const minBytes = Math.max(0, Number(minSizeBytes) || 0);
+
+    return (Array.isArray(folderGroups) ? folderGroups : []).filter((fg) => {
+      if (!fg) return false;
+      if (minBytes > 0 && (Number(fg.recoverableBytes) || 0) < minBytes) return false;
+
+      const pathA = String(fg.folderA && fg.folderA.path ? fg.folderA.path : "").toLowerCase();
+      const pathB = String(fg.folderB && fg.folderB.path ? fg.folderB.path : "").toLowerCase();
+
+      if (folder && !pathA.includes(folder) && !pathB.includes(folder)) {
+        return false;
+      }
+
+      if (kw) {
+        const matchedPath = pathA.includes(kw) || pathB.includes(kw);
+        const matchedFile =
+          (Array.isArray(fg.sharedFilesB) &&
+            fg.sharedFilesB.some((f) => String(f.name || "").toLowerCase().includes(kw))) ||
+          (Array.isArray(fg.sharedFilesA) &&
+            fg.sharedFilesA.some((f) => String(f.name || "").toLowerCase().includes(kw)));
+        if (!matchedPath && !matchedFile) return false;
+      }
+
+      return true;
+    });
+  }
+
+  // === MODULE: src/selection.js ===
+  const KEEP_ONE_RULES = [
+    { id: "largest", label: "Keep Largest" },
+    { id: "oldest", label: "Keep Oldest" },
+    { id: "newest", label: "Keep Newest" },
+    { id: "shortest_path", label: "Keep Shortest Path" },
+    { id: "preferred_folder", label: "Keep Preferred Folder" },
+  ];
+
+  function parseItemTimestamp(item, fallbackValue) {
+    const ts = Date.parse(item && (item.created_time || item.modified_time) ? (item.created_time || item.modified_time) : "");
+    return Number.isFinite(ts) ? ts : fallbackValue;
+  }
+
+  function getFolderPath(item) {
+    const full = typeof item?.path === "string" ? item.path : "";
+    const slash = full.lastIndexOf("/");
+    return slash > 0 ? full.slice(0, slash) : "/";
+  }
+
+  function chooseKeeperItem(
+    items,
+    rule = "largest",
+    preferredFolder = "",
+    protectedFolders = []
+  ) {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const pref = String(preferredFolder || "").trim().toLowerCase();
+
+    const sorted = items.slice().sort((a, b) => {
+      // Hard guardrail: protected copies always rank ahead of unprotected copies
+      const aProt = isPathProtected(a, protectedFolders) ? 1 : 0;
+      const bProt = isPathProtected(b, protectedFolders) ? 1 : 0;
+      if (aProt !== bProt) return bProt - aProt;
+
+      if (rule === "preferred_folder" && pref) {
+        const aMatch = String(a.path || "").toLowerCase().includes(pref) ? 1 : 0;
+        const bMatch = String(b.path || "").toLowerCase().includes(pref) ? 1 : 0;
+        if (aMatch !== bMatch) return bMatch - aMatch;
+      }
+
+      if (rule === "largest") {
+        const sizeDiff = (Number(b.size) || 0) - (Number(a.size) || 0);
+        if (sizeDiff !== 0) return sizeDiff;
+      } else if (rule === "oldest") {
+        const ta = parseItemTimestamp(a, Number.MAX_SAFE_INTEGER);
+        const tb = parseItemTimestamp(b, Number.MAX_SAFE_INTEGER);
+        if (ta !== tb) return ta - tb;
+      } else if (rule === "newest") {
+        const ta = parseItemTimestamp(a, 0);
+        const tb = parseItemTimestamp(b, 0);
+        if (ta !== tb) return tb - ta;
+      } else if (rule === "shortest_path") {
+        const lenA = String(a.path || a.name || "").length;
+        const lenB = String(b.path || b.name || "").length;
+        if (lenA !== lenB) return lenA - lenB;
+        const depthA = getFolderPath(a).split("/").filter(Boolean).length;
+        const depthB = getFolderPath(b).split("/").filter(Boolean).length;
+        if (depthA !== depthB) return depthA - depthB;
+      } else {
+        // Fallback tie-break for preferred_folder when both or neither match: keep largest
+        const sizeDiff = (Number(b.size) || 0) - (Number(a.size) || 0);
+        if (sizeDiff !== 0) return sizeDiff;
+      }
+
+      // Deterministic tie-breakers: oldest created_time, shortest path, lexical id
+      const ta = parseItemTimestamp(a, Number.MAX_SAFE_INTEGER);
+      const tb = parseItemTimestamp(b, Number.MAX_SAFE_INTEGER);
+      if (ta !== tb) return ta - tb;
+      const pathDiff = String(a.path || "").length - String(b.path || "").length;
+      if (pathDiff !== 0) return pathDiff;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+
+    return sorted[0];
+  }
+
+  /**
+   * Smart Keep-1 batch selector.
+   * Defaults to Tier 1 ("exact") only unless caller explicitly passes fuzzy tiers.
+   * Hard guardrail: NEVER auto-selects files inside protectedFolders; keeps protected copies.
+   */
+  function applyKeepOneSelection(
+    groups,
+    selectedSet,
+    {
+      rule = "largest",
+      tiers = ["exact"],
+      preferredFolder = "",
+      protectedFolders = [],
+      clearBefore = true,
+    } = {}
+  ) {
+    const allowedTiers = new Set(Array.isArray(tiers) && tiers.length > 0 ? tiers : ["exact"]);
+    if (clearBefore) {
+      selectedSet.clear();
+    }
+
+    let groupsAffected = 0;
+    let itemsSelected = 0;
+    let skippedProtected = 0;
+
+    const pref = String(preferredFolder || "").trim().toLowerCase();
+
+    for (const group of Array.isArray(groups) ? groups : []) {
+      if (!group || !allowedTiers.has(group.tier)) continue;
+      if (!Array.isArray(group.items) || group.items.length < 2) continue;
+
+      if (rule === "preferred_folder") {
+        if (!pref) continue;
+        const hasMatch = group.items.some((item) =>
+          String(item.path || "").toLowerCase().includes(pref)
+        );
+        if (!hasMatch) continue;
+      }
+
+      const keeper = chooseKeeperItem(group.items, rule, preferredFolder, protectedFolders);
+      if (!keeper) continue;
+
+      selectedSet.delete(keeper.id);
+      let selectedInGroup = 0;
+      for (const item of group.items) {
+        if (item.id === keeper.id) continue;
+        if (isPathProtected(item, protectedFolders)) {
+          selectedSet.delete(item.id);
+          skippedProtected += 1;
+          continue;
+        }
+        selectedSet.add(item.id);
+        itemsSelected += 1;
+        selectedInGroup += 1;
+      }
+      if (selectedInGroup > 0) {
+        groupsAffected += 1;
+      }
+    }
+
+    return { groupsAffected, itemsSelected, skippedProtected, totalSelected: selectedSet.size };
+  }
+
+  function selectFilesByFolder(
+    groups,
+    selectedSet,
+    folderQuery,
+    { additive = true, protectedFolders = [] } = {}
+  ) {
+    const q = String(folderQuery || "").trim().toLowerCase();
+    if (!additive) selectedSet.clear();
+    if (!q) return { matched: 0, skippedProtected: 0, totalSelected: selectedSet.size };
+
+    let matched = 0;
+    let skippedProtected = 0;
+    const seen = new Set();
+    for (const group of Array.isArray(groups) ? groups : []) {
+      for (const item of group.items || []) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        const folderPath = getFolderPath(item).toLowerCase();
+        const fullPath = String(item.path || "").toLowerCase();
+        if (folderPath.includes(q) || fullPath.includes(q)) {
+          if (isPathProtected(item, protectedFolders)) {
+            selectedSet.delete(item.id);
+            skippedProtected += 1;
+            continue;
+          }
+          selectedSet.add(item.id);
+          matched += 1;
+        }
+      }
+    }
+    return { matched, skippedProtected, totalSelected: selectedSet.size };
+  }
+
+  function invertGroupSelection(groups, selectedSet, { protectedFolders = [] } = {}) {
+    let skippedProtected = 0;
+    const seen = new Set();
+    for (const group of Array.isArray(groups) ? groups : []) {
+      for (const item of group.items || []) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        if (selectedSet.has(item.id)) {
+          selectedSet.delete(item.id);
+        } else if (isPathProtected(item, protectedFolders)) {
+          skippedProtected += 1;
+        } else {
+          selectedSet.add(item.id);
+        }
+      }
+    }
+    return { skippedProtected, totalSelected: selectedSet.size };
+  }
+
+  /**
+   * Safely selects shared copies in Folder B (or Folder A) of a folder-overlap card,
+   * enforcing both Protected Folders Whitelist and the hard All-Copies Deletion Lock.
+   */
+  function selectFolderOverlapCopies(
+    folderGroup,
+    selectedSet,
+    { target = "B", protectedFolders = [], allGroups = [] } = {}
+  ) {
+    if (!folderGroup || typeof folderGroup !== "object") {
+      return { selected: 0, skippedProtected: 0, skippedLock: 0, totalSelected: selectedSet.size };
+    }
+
+    const targetFiles =
+      target === "A"
+        ? Array.isArray(folderGroup.sharedFilesA)
+          ? folderGroup.sharedFilesA
+          : []
+        : Array.isArray(folderGroup.sharedFilesB)
+        ? folderGroup.sharedFilesB
+        : [];
+    const counterpartFiles =
+      target === "A"
+        ? Array.isArray(folderGroup.sharedFilesB)
+          ? folderGroup.sharedFilesB
+          : []
+        : Array.isArray(folderGroup.sharedFilesA)
+        ? folderGroup.sharedFilesA
+        : [];
+
+    // Map counterpart copies by lowercase hash
+    const counterpartByHash = new Map();
+    for (const f of counterpartFiles) {
+      const h = typeof f.hash === "string" ? f.hash.trim().toLowerCase() : "";
+      if (!h) continue;
+      let list = counterpartByHash.get(h);
+      if (!list) {
+        list = [];
+        counterpartByHash.set(h, list);
+      }
+      list.push(f);
+    }
+
+    // Index duplicate groups by item ID for fast lock checks
+    const groupsByItemId = new Map();
+    for (const g of Array.isArray(allGroups) ? allGroups : []) {
+      const items = Array.isArray(g && g.items) ? g.items : [];
+      for (const it of items) {
+        let list = groupsByItemId.get(it.id);
+        if (!list) {
+          list = [];
+          groupsByItemId.set(it.id, list);
+        }
+        list.push(g);
+      }
+    }
+
+    let selected = 0;
+    let skippedProtected = 0;
+    let skippedLock = 0;
+
+    for (const item of targetFiles) {
+      if (!item || !item.id) continue;
+      if (isPathProtected(item, protectedFolders)) {
+        selectedSet.delete(item.id);
+        skippedProtected += 1;
+        continue;
+      }
+      if (selectedSet.has(item.id)) continue;
+
+      // Guard 1: ensure at least one counterpart copy in the other folder remains unselected
+      const h = typeof item.hash === "string" ? item.hash.trim().toLowerCase() : "";
+      const counterparts = counterpartByHash.get(h) || [];
+      const hasSafeCounterpart = counterparts.some((c) => !selectedSet.has(c.id));
+      if (!hasSafeCounterpart) {
+        skippedLock += 1;
+        continue;
+      }
+
+      // Guard 2: ensure selecting item does not trigger All-Copies Lock in any active duplicate group
+      const relatedGroups = groupsByItemId.get(item.id) || [];
+      let wouldLock = false;
+      for (const g of relatedGroups) {
+        const remainingUnselected = g.items.filter(
+          (it) => it.id !== item.id && !selectedSet.has(it.id)
+        );
+        if (remainingUnselected.length === 0) {
+          wouldLock = true;
+          break;
+        }
+      }
+      if (wouldLock) {
+        skippedLock += 1;
+        continue;
+      }
+
+      selectedSet.add(item.id);
+      selected += 1;
+    }
+
+    return { selected, skippedProtected, skippedLock, totalSelected: selectedSet.size };
+  }
+
+  function deselectProtectedItems(files, selectedSet, protectedFolders = []) {
+    let deselected = 0;
+    for (const item of Array.isArray(files) ? files : []) {
+      if (!item || !item.id) continue;
+      if (selectedSet.has(item.id) && isPathProtected(item, protectedFolders)) {
+        selectedSet.delete(item.id);
+        deselected += 1;
+      }
+    }
+    return { deselected, totalSelected: selectedSet.size };
+  }
+
+  /**
+   * Hard All-Copies Deletion Lock:
+   * Refuses any batchMove or batchTrash if EVERY file in any duplicate group is selected.
+   */
+  function checkAllCopiesLock(groups, selectedSet) {
+    const offendingGroupKeys = [];
+    const selectedItemMap = new Map();
+    const knownItemIds = new Set();
+
+    for (const group of Array.isArray(groups) ? groups : []) {
+      const items = Array.isArray(group.items) ? group.items : [];
+      if (items.length === 0) continue;
+
+      let selectedInGroup = 0;
+      for (const item of items) {
+        knownItemIds.add(item.id);
+        if (selectedSet.has(item.id)) {
+          selectedInGroup += 1;
+          if (!selectedItemMap.has(item.id)) {
+            selectedItemMap.set(item.id, item);
+          }
+        }
+      }
+
+      if (selectedInGroup === items.length) {
+        offendingGroupKeys.push(group.key);
+      }
+    }
+
+    const unknownSelectedIds = [];
+    for (const id of selectedSet) {
+      if (!knownItemIds.has(id)) {
+        unknownSelectedIds.push(id);
+      }
+    }
+
+    const selectedItems = Array.from(selectedItemMap.values());
+    const totalBytes = selectedItems.reduce((sum, item) => sum + Math.max(0, Number(item.size) || 0), 0);
+
+    return {
+      ok: offendingGroupKeys.length === 0 && unknownSelectedIds.length === 0,
+      offendingGroupKeys,
+      unknownSelectedIds,
+      selectedItems,
+      selectedCount: selectedItems.length,
+      totalBytes,
+    };
+  }
+
+  function createSelectionManager() {
+    const selectedIds = new Set();
+
+    return {
+      selectedIds,
+      isSelected(id) {
+        return selectedIds.has(id);
+      },
+      setSelected(id, checked) {
+        if (!id) return false;
+        if (checked) {
+          selectedIds.add(id);
+        } else {
+          selectedIds.delete(id);
+        }
+        return selectedIds.has(id);
+      },
+      toggle(id) {
+        if (!id) return false;
+        if (selectedIds.has(id)) {
+          selectedIds.delete(id);
+          return false;
+        }
+        selectedIds.add(id);
+        return true;
+      },
+      clear() {
+        selectedIds.clear();
+      },
+      pruneToValidIds(validIdSet) {
+        for (const id of Array.from(selectedIds)) {
+          if (!validIdSet.has(id)) selectedIds.delete(id);
+        }
+      },
+      getSelectedIds() {
+        return Array.from(selectedIds);
+      },
+      size() {
+        return selectedIds.size;
+      },
+      applyKeepOne(groups, options) {
+        return applyKeepOneSelection(groups, selectedIds, options);
+      },
+      selectByFolder(groups, folderQuery, options) {
+        return selectFilesByFolder(groups, selectedIds, folderQuery, options);
+      },
+      invert(groups, options) {
+        return invertGroupSelection(groups, selectedIds, options);
+      },
+      selectFolderOverlap(folderGroup, options) {
+        return selectFolderOverlapCopies(folderGroup, selectedIds, options);
+      },
+      deselectProtected(files, protectedFolders) {
+        return deselectProtectedItems(files, selectedIds, protectedFolders);
+      },
+      checkLock(groups) {
+        return checkAllCopiesLock(groups, selectedIds);
+      },
+    };
+  }
+
+  // === MODULE: src/ui-shadow.js ===
+  const SHADOW_STYLES = `
+  :host {
+    all: initial;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #e6edf3;
+  }
+  * {
+    box-sizing: border-box;
+  }
+  .ppd-launcher {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 2147483640;
+    background: #1f6feb;
+    color: #ffffff;
+    border: 1px solid #388bfd;
+    border-radius: 999px;
+    padding: 10px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    transition: background 0.15s ease, transform 0.15s ease;
+  }
+  .ppd-launcher:hover {
+    background: #388bfd;
+    transform: translateY(-1px);
+  }
+  .ppd-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 2147483645;
+    background: rgba(5, 8, 14, 0.76);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+  }
+  .ppd-backdrop.open {
+    display: flex;
+  }
+  .ppd-modal {
+    width: 1040px;
+    max-width: 96vw;
+    max-height: 92vh;
+    overflow: hidden;
+    background: #0d1117;
+    color: #e6edf3;
+    border: 1px solid #30363d;
+    border-radius: 12px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .ppd-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    border-bottom: 1px solid #21262d;
+    background: #161b22;
+    flex-shrink: 0;
+  }
+  .ppd-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ppd-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .ppd-badge {
+    background: #21262d;
+    color: #8b949e;
+    border: 1px solid #30363d;
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .ppd-badge-recoverable {
+    background: rgba(46, 160, 67, 0.16);
+    color: #56d364;
+    border-color: rgba(46, 160, 67, 0.45);
+  }
+  .ppd-close {
+    background: transparent;
+    color: #8b949e;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    width: 28px;
+    height: 28px;
+    cursor: pointer;
+    font-size: 14px;
+  }
+  .ppd-close:hover {
+    color: #ffffff;
+    border-color: #8b949e;
+  }
+  .ppd-body {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+    flex: 1;
+  }
+  .ppd-card {
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 8px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .ppd-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ppd-card-title {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #8b949e;
+  }
+  .ppd-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .ppd-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1;
+    min-width: 125px;
+  }
+  .ppd-label {
+    font-size: 11px;
+    color: #8b949e;
+  }
+  .ppd-input,
+  .ppd-select {
+    background: #0d1117;
+    color: #e6edf3;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+  .ppd-input:disabled,
+  .ppd-select:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .ppd-btn {
+    background: #21262d;
+    color: #e6edf3;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .ppd-btn:hover:not(:disabled) {
+    background: #30363d;
+  }
+  .ppd-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .ppd-btn-primary {
+    background: #238636;
+    border-color: #2ea043;
+    color: #ffffff;
+  }
+  .ppd-btn-primary:hover:not(:disabled) {
+    background: #2ea043;
+  }
+  .ppd-btn-info {
+    background: #1f6feb;
+    border-color: #388bfd;
+    color: #ffffff;
+  }
+  .ppd-btn-info:hover:not(:disabled) {
+    background: #388bfd;
+  }
+  .ppd-btn-danger {
+    background: #da3633;
+    border-color: #f85149;
+    color: #ffffff;
+  }
+  .ppd-btn-danger:hover:not(:disabled) {
+    background: #f85149;
+  }
+  .ppd-btn-warn {
+    background: #9e6a03;
+    border-color: #d29922;
+    color: #ffffff;
+  }
+  .ppd-btn-warn:hover:not(:disabled) {
+    background: #bb8009;
+  }
+  .ppd-auth-banner {
+    display: none;
+    background: rgba(187, 128, 9, 0.16);
+    border: 1px solid #d29922;
+    border-radius: 8px;
+    padding: 10px 12px;
+    gap: 8px;
+    flex-direction: column;
+  }
+  .ppd-auth-banner.visible {
+    display: flex;
+  }
+  .ppd-auth-text {
+    font-size: 12px;
+    color: #f2cc60;
+    line-height: 1.45;
+  }
+  .ppd-stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .ppd-stat {
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 7px 9px;
+  }
+  .ppd-stat-label {
+    font-size: 11px;
+    color: #8b949e;
+  }
+  .ppd-stat-val {
+    font-size: 15px;
+    font-weight: 700;
+    margin-top: 2px;
+  }
+  .ppd-status-line {
+    font-size: 12px;
+    color: #c9d1d9;
+    min-height: 17px;
+  }
+  .ppd-hidden-input {
+    display: none;
+  }
+  .ppd-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .ppd-tab {
+    background: #0d1117;
+    color: #8b949e;
+    border: 1px solid #30363d;
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ppd-tab.active {
+    background: #1f6feb;
+    border-color: #388bfd;
+    color: #ffffff;
+  }
+  .ppd-groups-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ppd-group-card {
+    background: #0d1117;
+    border: 1px solid #30363d;
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .ppd-group-card.locked-error {
+    border-color: #f85149;
+    box-shadow: 0 0 0 1px rgba(248, 81, 73, 0.45);
+  }
+  .ppd-group-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 11px;
+    background: #161b22;
+    border-bottom: 1px solid #21262d;
+  }
+  .ppd-group-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .ppd-tier-badge {
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+  }
+  .ppd-tier-exact {
+    background: rgba(46, 160, 67, 0.2);
+    color: #56d364;
+    border: 1px solid rgba(46, 160, 67, 0.45);
+  }
+  .ppd-tier-visual {
+    background: rgba(163, 113, 247, 0.2);
+    color: #d2a8ff;
+    border: 1px solid rgba(163, 113, 247, 0.45);
+  }
+  .ppd-tier-duration {
+    background: rgba(56, 139, 253, 0.2);
+    color: #79c0ff;
+    border: 1px solid rgba(56, 139, 253, 0.45);
+  }
+  .ppd-tier-name {
+    background: rgba(210, 153, 34, 0.2);
+    color: #e3b341;
+    border: 1px solid rgba(210, 153, 34, 0.45);
+  }
+  .ppd-tier-folders {
+    background: rgba(57, 197, 207, 0.2);
+    color: #56d4dd;
+    border: 1px solid rgba(57, 197, 207, 0.45);
+  }
+  .ppd-protected-badge {
+    display: inline-block;
+    background: rgba(46, 160, 67, 0.2);
+    color: #56d364;
+    border: 1px solid rgba(46, 160, 67, 0.55);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    flex-shrink: 0;
+  }
+  .ppd-protected-panel {
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ppd-protected-panel.collapsed {
+    display: none;
+  }
+  .ppd-protected-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .ppd-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(46, 160, 67, 0.14);
+    color: #7ee787;
+    border: 1px solid rgba(46, 160, 67, 0.45);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .ppd-chip-remove {
+    background: transparent;
+    border: none;
+    color: #7ee787;
+    cursor: pointer;
+    font-size: 13px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+  .ppd-chip-remove:hover {
+    color: #ff7b72;
+  }
+  .ppd-item-name-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .ppd-item-row.protected-row {
+    background: rgba(46, 160, 67, 0.05);
+  }
+  .ppd-folder-card-body {
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .ppd-folder-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .ppd-folder-box {
+    background: #161b22;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .ppd-folder-path {
+    font-size: 12px;
+    font-weight: 600;
+    color: #e6edf3;
+    word-break: break-all;
+  }
+  .ppd-folder-samples {
+    font-size: 11px;
+    color: #8b949e;
+    line-height: 1.45;
+  }
+  .ppd-pagination {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    padding: 7px 11px;
+  }
+  .ppd-page-info {
+    font-size: 12px;
+    color: #8b949e;
+  }
+  .ppd-dhash-bar {
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ppd-progress-track {
+    width: 100%;
+    height: 7px;
+    background: #21262d;
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .ppd-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #8957e5, #388bfd);
+    transition: width 0.15s ease;
+  }
+  .ppd-slider-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 185px;
+  }
+  .ppd-slider {
+    width: 100%;
+    accent-color: #a371f7;
+    cursor: pointer;
+  }
+  .ppd-check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: #c9d1d9;
+    cursor: pointer;
+    user-select: none;
+  }
+  .ppd-lock-badge {
+    background: rgba(248, 81, 73, 0.2);
+    color: #ff7b72;
+    border: 1px solid #f85149;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 700;
+  }
+  .ppd-group-meta {
+    font-size: 11px;
+    color: #8b949e;
+  }
+  .ppd-item-row {
+    display: grid;
+    grid-template-columns: 24px 56px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 11px;
+    border-bottom: 1px solid #21262d;
+  }
+  .ppd-item-row:last-child {
+    border-bottom: none;
+  }
+  .ppd-item-row.selected {
+    background: rgba(248, 81, 73, 0.08);
+  }
+  .ppd-thumb {
+    width: 56px;
+    height: 36px;
+    border-radius: 4px;
+    object-fit: cover;
+    background: #161b22;
+    border: 1px solid #30363d;
+    cursor: pointer;
+  }
+  .ppd-thumb:hover {
+    border-color: #58a6ff;
+  }
+  .ppd-thumb-placeholder {
+    width: 56px;
+    height: 36px;
+    border-radius: 4px;
+    background: #161b22;
+    border: 1px solid #21262d;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    color: #6e7681;
+    cursor: pointer;
+  }
+  .ppd-thumb-placeholder:hover {
+    border-color: #58a6ff;
+    color: #e6edf3;
+  }
+  .ppd-item-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .ppd-btn-sm {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  .ppd-item-main {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ppd-item-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: #e6edf3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ppd-item-path {
+    font-size: 11px;
+    color: #8b949e;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ppd-item-meta {
+    font-size: 11px;
+    color: #8b949e;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ppd-item-link {
+    color: #58a6ff;
+    font-size: 11px;
+    text-decoration: none;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .ppd-item-link:hover {
+    text-decoration: underline;
+  }
+  .ppd-empty {
+    text-align: center;
+    padding: 20px 12px;
+    color: #8b949e;
+    font-size: 12px;
+  }
+  .ppd-confirm-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(5, 8, 14, 0.8);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 20;
+  }
+  .ppd-confirm-overlay.open {
+    display: flex;
+  }
+  .ppd-confirm-dialog {
+    width: 480px;
+    max-width: 100%;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 10px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.7);
+  }
+  .ppd-confirm-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .ppd-confirm-summary {
+    font-size: 13px;
+    color: #c9d1d9;
+    line-height: 1.5;
+  }
+  .ppd-lock-alert {
+    display: none;
+    background: rgba(248, 81, 73, 0.14);
+    border: 1px solid #f85149;
+    border-radius: 6px;
+    padding: 10px;
+    font-size: 12px;
+    color: #ff7b72;
+    line-height: 1.45;
+  }
+  .ppd-lock-alert.visible {
+    display: block;
+  }
+  .ppd-scan-body.collapsed {
+    display: none;
+  }
+  .ppd-preview-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(5, 8, 14, 0.84);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 25;
+  }
+  .ppd-preview-overlay.open {
+    display: flex;
+  }
+  .ppd-preview-dialog {
+    width: 760px;
+    max-width: 100%;
+    max-height: 88vh;
+    overflow-y: auto;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 10px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.75);
+  }
+  .ppd-preview-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .ppd-preview-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ppd-preview-stage {
+    background: #010409;
+    border: 1px solid #21262d;
+    border-radius: 8px;
+    min-height: 200px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    padding: 8px;
+    gap: 8px;
+  }
+  .ppd-preview-video {
+    width: 100%;
+    max-height: 380px;
+    background: #000000;
+    border-radius: 6px;
+    display: none;
+  }
+  .ppd-preview-video.visible {
+    display: block;
+  }
+  .ppd-preview-img {
+    max-width: 100%;
+    max-height: 260px;
+    border-radius: 6px;
+    object-fit: contain;
+    display: none;
+  }
+  .ppd-preview-img.visible {
+    display: block;
+  }
+  .ppd-preview-note {
+    font-size: 12px;
+    color: #8b949e;
+    text-align: center;
+  }
+  .ppd-preview-meta {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 12px;
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 10px;
+    font-size: 12px;
+  }
+  .ppd-preview-meta-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .ppd-preview-meta-row.full {
+    grid-column: 1 / -1;
+  }
+  .ppd-preview-meta-val {
+    color: #e6edf3;
+    word-break: break-all;
+  }
+  .ppd-preview-retry {
+    display: none;
+  }
+  .ppd-preview-retry.visible {
+    display: inline-block;
+  }
+  @media (max-width: 720px) {
+    .ppd-launcher {
+      right: 12px;
+      bottom: 12px;
+      padding: 8px 13px;
+      font-size: 12px;
+    }
+    .ppd-backdrop {
+      padding: 6px;
+      align-items: flex-end;
+    }
+    .ppd-modal {
+      width: 100vw;
+      max-width: 100vw;
+      max-height: 95vh;
+      border-radius: 10px;
+    }
+    .ppd-header {
+      padding: 10px 12px;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .ppd-body {
+      padding: 10px 12px;
+      gap: 10px;
+    }
+    .ppd-card {
+      padding: 9px 10px;
+    }
+    .ppd-card-header {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .ppd-stats {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .ppd-field {
+      min-width: calc(50% - 4px);
+    }
+    .ppd-tabs {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      padding-bottom: 3px;
+    }
+    .ppd-tab {
+      flex-shrink: 0;
+    }
+    .ppd-item-row {
+      grid-template-columns: 22px 48px minmax(0, 1fr);
+      gap: 8px;
+      padding: 8px 9px;
+    }
+    .ppd-thumb,
+    .ppd-thumb-placeholder {
+      width: 48px;
+      height: 32px;
+    }
+    .ppd-item-actions {
+      grid-column: 1 / -1;
+      justify-content: flex-start;
+      flex-wrap: wrap;
+    }
+    .ppd-folder-pair {
+      grid-template-columns: 1fr;
+    }
+    .ppd-pagination {
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .ppd-preview-overlay,
+    .ppd-confirm-overlay {
+      padding: 8px;
+    }
+    .ppd-preview-dialog {
+      width: 100%;
+      max-height: 92vh;
+      padding: 11px 12px;
+    }
+    .ppd-preview-meta {
+      grid-template-columns: 1fr;
+    }
+  }
+  `;
+
+  function createEl(doc, tag, attrs = {}, children = []) {
+    const node = doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "className") {
+        node.className = v;
+      } else if (k === "textContent") {
+        node.textContent = v;
+      } else if (k === "disabled") {
+        node.disabled = Boolean(v);
+      } else if (k === "checked") {
+        node.checked = Boolean(v);
+      } else if (k === "value") {
+        node.value = v;
+      } else if (k.startsWith("on") && typeof v === "function") {
+        node.addEventListener(k.slice(2).toLowerCase(), v);
+      } else if (v !== undefined && v !== null) {
+        node.setAttribute(k, String(v));
+      }
+    }
+    for (const child of children) {
+      if (child !== null && child !== undefined) {
+        node.appendChild(typeof child === "string" ? doc.createTextNode(child) : child);
+      }
+    }
+    return node;
+  }
+
+  function buildOpenFolderHref(origin, parentId) {
+    const safeOrigin = typeof origin === "string" && origin.startsWith("https://") ? origin : "";
+    if (!safeOrigin) return "#";
+    return parentId
+      ? `${safeOrigin}/drive/all/${encodeURIComponent(parentId)}`
+      : `${safeOrigin}/drive/all`;
+  }
+
+  function formatShortDate(iso) {
+    if (!iso || typeof iso !== "string") return "--";
+    return iso.length >= 10 ? iso.slice(0, 10) : iso;
+  }
+
+  function createShadowUI({
+    doc = document,
+    appOrigin = "",
+    initialFolderId = "",
+    onStartScan = () => {},
+    onPause = () => {},
+    onResume = () => {},
+    onCancel = () => {},
+    onAuthRetry = () => {},
+    onExportJson = () => {},
+    onImportJson = () => {},
+    onClearCache = () => {},
+    onFilterChange = () => {},
+    onToggleItem = () => {},
+    onAutoSelect = () => {},
+    onSelectByFolder = () => {},
+    onInvertSelection = () => {},
+    onClearSelection = () => {},
+    onRequestQuarantine = () => {},
+    onRequestTrash = () => {},
+    onUndoMove = () => {},
+    onDownloadReceipt = () => {},
+    onCancelAction = () => {},
+    onStartHashing = () => {},
+    onPauseHashing = () => {},
+    onResumeHashing = () => {},
+    onCancelHashing = () => {},
+    onPreviewItem = () => {},
+    onClosePreview = () => {},
+    onRetryPreview = () => {},
+    onAddProtectedFolder = () => {},
+    onRemoveProtectedFolder = () => {},
+    onSelectFolderOverlap = () => {},
+    onPageChange = () => {},
+  } = {}) {
+    const host = doc.createElement("div");
+    host.id = "ppd-v2-host";
+    const shadow = host.attachShadow({ mode: "open" });
+
+    const styleEl = doc.createElement("style");
+    styleEl.textContent = SHADOW_STYLES;
+    shadow.appendChild(styleEl);
+
+    const cachedBadge = createEl(doc, "span", {
+      className: "ppd-badge",
+      textContent: "Cached: 0 files",
+    });
+    const recoverableBadge = createEl(doc, "span", {
+      className: "ppd-badge ppd-badge-recoverable",
+      textContent: "Recoverable: 0 B",
+    });
+    const selectedBadge = createEl(doc, "span", {
+      className: "ppd-badge",
+      textContent: "Selected: 0 (0 B)",
+    });
+
+    const authText = createEl(doc, "div", { className: "ppd-auth-text", textContent: "" });
+    const authRetryBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-warn",
+      type: "button",
+      textContent: "Refresh PikPak session / retry",
+      onClick: () => onAuthRetry(),
+    });
+    const authBanner = createEl(doc, "div", { className: "ppd-auth-banner" }, [
+      authText,
+      createEl(doc, "div", { className: "ppd-row" }, [authRetryBtn]),
+    ]);
+
+    // === Scan & Cache Controls (M1 preserved) ===
+    const scopeSelect = createEl(doc, "select", { className: "ppd-select" }, [
+      createEl(doc, "option", { value: "full", textContent: "Full Drive (replaces cache)" }),
+      createEl(doc, "option", { value: "current", textContent: "Current Folder (upsert)" }),
+      createEl(doc, "option", { value: "selected", textContent: "Selected Folder (upsert)" }),
+    ]);
+
+    const folderIdInput = createEl(doc, "input", {
+      className: "ppd-input",
+      type: "text",
+      placeholder: "Folder ID (blank = root)",
+      value: initialFolderId,
+      disabled: true,
+    });
+
+    const concurrencySelect = createEl(doc, "select", { className: "ppd-select" }, [
+      createEl(doc, "option", { value: "2", textContent: "2 workers" }),
+      createEl(doc, "option", { value: "3", textContent: "3 workers (default)" }),
+      createEl(doc, "option", { value: "4", textContent: "4 workers" }),
+    ]);
+    concurrencySelect.value = "3";
+
+    const delayInput = createEl(doc, "input", {
+      className: "ppd-input",
+      type: "number",
+      min: "0",
+      max: "5000",
+      step: "50",
+      value: "200",
+    });
+
+    function syncFolderInputState() {
+      const scope = scopeSelect.value;
+      if (scope === "full") {
+        folderIdInput.disabled = true;
+        folderIdInput.placeholder = "Full Drive (parent_id = '')";
+      } else if (scope === "current") {
+        folderIdInput.disabled = false;
+        folderIdInput.placeholder = "Auto-detected or paste Folder ID";
+      } else {
+        folderIdInput.disabled = false;
+        folderIdInput.placeholder = "Enter target Folder ID";
+      }
+    }
+    scopeSelect.addEventListener("change", syncFolderInputState);
+    syncFolderInputState();
+
+    const startBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-primary",
+      type: "button",
+      textContent: "Start Scan",
+      onClick: () => {
+        onStartScan({
+          scope: scopeSelect.value,
+          folderId: folderIdInput.value.trim(),
+          concurrency: Number(concurrencySelect.value),
+          delayMs: Math.max(0, Number(delayInput.value) || 0),
+        });
+      },
+    });
+    const pauseBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Pause",
+      disabled: true,
+      onClick: () => onPause(),
+    });
+    const resumeBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Resume",
+      disabled: true,
+      onClick: () => onResume(),
+    });
+    const cancelBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger",
+      type: "button",
+      textContent: "Cancel",
+      disabled: true,
+      onClick: () => onCancel(),
+    });
+
+    const statFolders = createEl(doc, "div", { className: "ppd-stat-val", textContent: "0" });
+    const statQueued = createEl(doc, "div", { className: "ppd-stat-val", textContent: "0" });
+    const statFiles = createEl(doc, "div", { className: "ppd-stat-val", textContent: "0" });
+    const statGroups = createEl(doc, "div", { className: "ppd-stat-val", textContent: "0" });
+    const statusLine = createEl(doc, "div", { className: "ppd-status-line", textContent: "Ready." });
+    const cacheSummary = createEl(doc, "div", {
+      className: "ppd-status-line",
+      textContent: "IndexedDB cache: 0 files",
+    });
+
+    const importInput = createEl(doc, "input", {
+      className: "ppd-hidden-input",
+      type: "file",
+      accept: "application/json,.json",
+      onChange: () => {
+        const file = importInput.files && importInput.files[0];
+        if (file) {
+          onImportJson(file);
+          importInput.value = "";
+        }
+      },
+    });
+
+    const exportBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Export JSON",
+      onClick: () => onExportJson(),
+    });
+    const importBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Import JSON",
+      onClick: () => importInput.click(),
+    });
+    const clearCacheBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger",
+      type: "button",
+      textContent: "Clear Cache",
+      onClick: () => onClearCache(),
+    });
+
+    const scanBody = createEl(doc, "div", { className: "ppd-scan-body" }, [
+      createEl(doc, "div", { className: "ppd-row" }, [
+        createEl(doc, "div", { className: "ppd-field" }, [
+          createEl(doc, "label", { className: "ppd-label", textContent: "Scan Scope" }),
+          scopeSelect,
+        ]),
+        createEl(doc, "div", { className: "ppd-field" }, [
+          createEl(doc, "label", { className: "ppd-label", textContent: "Folder ID" }),
+          folderIdInput,
+        ]),
+        createEl(doc, "div", { className: "ppd-field" }, [
+          createEl(doc, "label", { className: "ppd-label", textContent: "Concurrency (2-4)" }),
+          concurrencySelect,
+        ]),
+        createEl(doc, "div", { className: "ppd-field" }, [
+          createEl(doc, "label", { className: "ppd-label", textContent: "Delay (ms)" }),
+          delayInput,
+        ]),
+      ]),
+      createEl(doc, "div", { className: "ppd-row" }, [
+        startBtn,
+        pauseBtn,
+        resumeBtn,
+        cancelBtn,
+        exportBtn,
+        importBtn,
+        clearCacheBtn,
+        importInput,
+      ]),
+      createEl(doc, "div", { className: "ppd-stats" }, [
+        createEl(doc, "div", { className: "ppd-stat" }, [
+          createEl(doc, "div", { className: "ppd-stat-label", textContent: "Folders Scanned" }),
+          statFolders,
+        ]),
+        createEl(doc, "div", { className: "ppd-stat" }, [
+          createEl(doc, "div", { className: "ppd-stat-label", textContent: "Folders Queued" }),
+          statQueued,
+        ]),
+        createEl(doc, "div", { className: "ppd-stat" }, [
+          createEl(doc, "div", { className: "ppd-stat-label", textContent: "Files Found" }),
+          statFiles,
+        ]),
+        createEl(doc, "div", { className: "ppd-stat" }, [
+          createEl(doc, "div", { className: "ppd-stat-label", textContent: "Dup Groups" }),
+          statGroups,
+        ]),
+      ]),
+      cacheSummary,
+    ]);
+
+    const toggleScanBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Hide Scan/Cache",
+      onClick: () => {
+        const collapsed = scanBody.classList.toggle("collapsed");
+        toggleScanBtn.textContent = collapsed ? "Show Scan/Cache" : "Hide Scan/Cache";
+      },
+    });
+
+    // === M2/M3 Duplicate Review Controls ===
+    let activeTier = "all";
+    let customDhashThreshold = null;
+
+    function updateDhashSliderLabel() {
+      const val = Number(dhashSlider.value);
+      const presetDefault = DHASH_PRESET_THRESHOLDS[presetSelect.value] ?? 7;
+      const modeLabel =
+        customDhashThreshold === null || val === presetDefault
+          ? presetSelect.value.charAt(0).toUpperCase() + presetSelect.value.slice(1)
+          : "Custom";
+      dhashSliderLabel.textContent = `Max dHash Distance: ${val} (${modeLabel})`;
+    }
+
+    function emitFilterState() {
+      onFilterChange({
+        tier: activeTier,
+        preset: presetSelect.value,
+        dhashThreshold: customDhashThreshold,
+        visualDurationGuard: durationGuardCheckbox.checked,
+        keyword: keywordInput.value,
+        minSizeMb: Math.max(0, Number(minSizeInput.value) || 0),
+        folderQuery: folderFilterInput.value,
+        sortBy: sortSelect.value,
+      });
+    }
+
+    const tierTabs = {};
+    const tierDefs = [
+      { id: "all", label: "All" },
+      { id: "exact", label: "Exact T1" },
+      { id: "visual", label: "Visual (dHash)" },
+      { id: "duration", label: "Duration T3" },
+      { id: "name", label: "Name T4" },
+      { id: "folders", label: "Folders" },
+    ];
+
+    const tabsRow = createEl(
+      doc,
+      "div",
+      { className: "ppd-tabs" },
+      tierDefs.map((def) => {
+        const btn = createEl(doc, "button", {
+          className: `ppd-tab${def.id === "all" ? " active" : ""}`,
+          type: "button",
+          textContent: `${def.label} (0)`,
+          onClick: () => {
+            activeTier = def.id;
+            for (const key of Object.keys(tierTabs)) {
+              tierTabs[key].classList.toggle("active", key === activeTier);
+            }
+            emitFilterState();
+          },
+        });
+        tierTabs[def.id] = btn;
+        return btn;
+      })
+    );
+
+    const presetSelect = createEl(
+      doc,
+      "select",
+      {
+        className: "ppd-select",
+        onChange: () => {
+          const nextDefault = DHASH_PRESET_THRESHOLDS[presetSelect.value] ?? 7;
+          customDhashThreshold = null;
+          dhashSlider.value = String(nextDefault);
+          updateDhashSliderLabel();
+          emitFilterState();
+        },
+      },
+      [
+        createEl(doc, "option", { value: "strict", textContent: "Strict (±1s / ≤4 bits / ≥90%)" }),
+        createEl(doc, "option", { value: "balanced", textContent: "Balanced (±2s / ≤7 bits / ≥75%)" }),
+        createEl(doc, "option", { value: "loose", textContent: "Loose (±3s / ≤10 bits / ≥60%)" }),
+      ]
+    );
+    presetSelect.value = "balanced";
+
+    const dhashSliderLabel = createEl(doc, "label", {
+      className: "ppd-label",
+      textContent: "Max dHash Distance: 7 (Balanced)",
+    });
+    const dhashSlider = createEl(doc, "input", {
+      className: "ppd-slider",
+      type: "range",
+      min: "0",
+      max: String(DHASH_MAX_THRESHOLD),
+      step: "1",
+      value: String(DHASH_PRESET_THRESHOLDS.balanced),
+      onInput: () => {
+        customDhashThreshold = Number(dhashSlider.value);
+        updateDhashSliderLabel();
+        emitFilterState();
+      },
+    });
+
+    const durationGuardCheckbox = createEl(doc, "input", {
+      type: "checkbox",
+      checked: true,
+      onChange: emitFilterState,
+    });
+    const durationGuardToggle = createEl(doc, "label", { className: "ppd-check-label" }, [
+      durationGuardCheckbox,
+      "Duration guard (±5s / 5%)",
+    ]);
+
+    // Thumbnail dHash Hashing Controls
+    const hashStartBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-info",
+      type: "button",
+      textContent: "Hash Video Thumbnails",
+      onClick: () => onStartHashing(),
+    });
+    const hashPauseBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Pause",
+      disabled: true,
+      onClick: () => onPauseHashing(),
+    });
+    const hashResumeBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Resume",
+      disabled: true,
+      onClick: () => onResumeHashing(),
+    });
+    const hashCancelBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger",
+      type: "button",
+      textContent: "Cancel",
+      disabled: true,
+      onClick: () => onCancelHashing(),
+    });
+    const hashProgressFill = createEl(doc, "div", { className: "ppd-progress-fill" });
+    const hashProgressText = createEl(doc, "div", {
+      className: "ppd-status-line",
+      textContent: "Visual dHash: idle (0 hashed, 0 cached, 0 skipped, 0 failed).",
+    });
+    const dhashBar = createEl(doc, "div", { className: "ppd-dhash-bar" }, [
+      createEl(doc, "div", { className: "ppd-row" }, [
+        hashStartBtn,
+        hashPauseBtn,
+        hashResumeBtn,
+        hashCancelBtn,
+        createEl(doc, "div", { className: "ppd-slider-field" }, [dhashSliderLabel, dhashSlider]),
+        durationGuardToggle,
+      ]),
+      createEl(doc, "div", { className: "ppd-progress-track" }, [hashProgressFill]),
+      hashProgressText,
+    ]);
+
+    const keywordInput = createEl(doc, "input", {
+      className: "ppd-input",
+      type: "text",
+      placeholder: "Search filename, path, or hash...",
+      onInput: emitFilterState,
+    });
+
+    const minSizeInput = createEl(doc, "input", {
+      className: "ppd-input",
+      type: "number",
+      min: "0",
+      step: "10",
+      value: "0",
+      placeholder: "Min MB",
+      onInput: emitFilterState,
+    });
+
+    const folderFilterInput = createEl(doc, "input", {
+      className: "ppd-input",
+      type: "text",
+      placeholder: "Filter or select folder path...",
+      onInput: emitFilterState,
+    });
+
+    const sortSelect = createEl(
+      doc,
+      "select",
+      { className: "ppd-select", onChange: emitFilterState },
+      [
+        createEl(doc, "option", { value: "size", textContent: "Sort items: Size" }),
+        createEl(doc, "option", { value: "date", textContent: "Sort items: Date" }),
+        createEl(doc, "option", { value: "path", textContent: "Sort items: Path" }),
+        createEl(doc, "option", { value: "name", textContent: "Sort items: Name" }),
+      ]
+    );
+
+    // Smart Keep-1 & Selection Toolbar
+    const keepRuleSelect = createEl(
+      doc,
+      "select",
+      { className: "ppd-select" },
+      KEEP_ONE_RULES.map((r) => createEl(doc, "option", { value: r.id, textContent: r.label }))
+    );
+
+    const preferredFolderInput = createEl(doc, "input", {
+      className: "ppd-input",
+      type: "text",
+      placeholder: "Preferred folder (for Keep Preferred Folder)",
+    });
+
+    const autoSelectExactBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-info",
+      type: "button",
+      textContent: "Auto-Select Exact (T1)",
+      onClick: () =>
+        onAutoSelect({
+          rule: keepRuleSelect.value,
+          preferredFolder: preferredFolderInput.value.trim(),
+          tiers: ["exact"],
+        }),
+    });
+
+    const autoSelectTabBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Auto-Select Active Tab",
+      onClick: () =>
+        onAutoSelect({
+          rule: keepRuleSelect.value,
+          preferredFolder: preferredFolderInput.value.trim(),
+          // Default to Tier 1 Exact on All or Folders tab; only select Visual/Duration/Name when explicitly on that tab
+          tiers: activeTier === "all" || activeTier === "folders" ? ["exact"] : [activeTier],
+        }),
+    });
+
+    const selectByFolderBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Select by Folder",
+      onClick: () => onSelectByFolder(folderFilterInput.value.trim()),
+    });
+
+    const invertSelBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Invert",
+      onClick: () => onInvertSelection(),
+    });
+
+    const clearSelBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Clear Selection",
+      onClick: () => onClearSelection(),
+    });
+
+    // Safe Cleanup Action Bar
+    const quarantineBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-warn",
+      type: "button",
+      textContent: "Quarantine (_Duplicates_Review)",
+      disabled: true,
+      onClick: () => onRequestQuarantine(),
+    });
+
+    const undoMoveBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-primary",
+      type: "button",
+      textContent: "1-Click Undo Move",
+      disabled: true,
+      onClick: () => onUndoMove(),
+    });
+
+    const downloadReceiptBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Download Receipt",
+      disabled: true,
+      onClick: () => onDownloadReceipt(),
+    });
+
+    const trashBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger",
+      type: "button",
+      textContent: "Move to Trash",
+      disabled: true,
+      onClick: () => onRequestTrash(),
+    });
+
+    const cancelActionBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger",
+      type: "button",
+      textContent: "Cancel Action",
+      disabled: true,
+      onClick: () => onCancelAction(),
+    });
+
+    // Protected Folders Whitelist Manager Panel
+    const protectedInput = createEl(doc, "input", {
+      className: "ppd-input",
+      type: "text",
+      placeholder: "Add protected folder path (e.g. /Favorites or /Archive/Keep)",
+    });
+    const addProtectedBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-primary",
+      type: "button",
+      textContent: "Add Protected Folder",
+      onClick: () => {
+        const val = protectedInput.value.trim();
+        if (!val) return;
+        onAddProtectedFolder(val);
+        protectedInput.value = "";
+      },
+    });
+    const protectedChips = createEl(doc, "div", { className: "ppd-protected-chips" }, [
+      createEl(doc, "span", {
+        className: "ppd-label",
+        textContent: "No protected folders configured yet. Files in protected folders are never auto-selected.",
+      }),
+    ]);
+    const protectedPanel = createEl(doc, "div", { className: "ppd-protected-panel collapsed" }, [
+      createEl(doc, "div", { className: "ppd-row" }, [
+        createEl(doc, "div", { className: "ppd-field" }, [protectedInput]),
+        addProtectedBtn,
+      ]),
+      protectedChips,
+    ]);
+    const toggleProtectedBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Protected Folders (0)",
+      onClick: () => {
+        protectedPanel.classList.toggle("collapsed");
+      },
+    });
+
+    const groupsContainer = createEl(doc, "div", { className: "ppd-groups-list" }, [
+      createEl(doc, "div", {
+        className: "ppd-empty",
+        textContent: "No duplicate groups yet. Run a scan or import a cached JSON file.",
+      }),
+    ]);
+
+    // Confirmation Modal inside Shadow DOM
+    const confirmTitle = createEl(doc, "h3", { className: "ppd-confirm-title", textContent: "" });
+    const confirmSummary = createEl(doc, "div", { className: "ppd-confirm-summary", textContent: "" });
+    const confirmLockAlert = createEl(doc, "div", { className: "ppd-lock-alert", textContent: "" });
+    let confirmCallback = null;
+
+    const confirmCancelBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Cancel",
+      onClick: () => closeConfirmModal(),
+    });
+
+    const confirmProceedBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger",
+      type: "button",
+      textContent: "Confirm",
+      onClick: () => {
+        const fn = confirmCallback;
+        closeConfirmModal();
+        if (typeof fn === "function") fn();
+      },
+    });
+
+    const confirmOverlay = createEl(doc, "div", { className: "ppd-confirm-overlay" }, [
+      createEl(doc, "div", { className: "ppd-confirm-dialog" }, [
+        confirmTitle,
+        confirmSummary,
+        confirmLockAlert,
+        createEl(doc, "div", { className: "ppd-row" }, [confirmCancelBtn, confirmProceedBtn]),
+      ]),
+    ]);
+
+    function openConfirmModal({
+      title,
+      summary,
+      proceedLabel = "Confirm",
+      proceedClass = "ppd-btn ppd-btn-danger",
+      lockBlocked = false,
+      lockMessage = "",
+      onConfirm = null,
+    }) {
+      confirmTitle.textContent = title;
+      confirmSummary.textContent = summary;
+      confirmProceedBtn.textContent = proceedLabel;
+      confirmProceedBtn.className = proceedClass;
+      confirmProceedBtn.disabled = Boolean(lockBlocked);
+      confirmLockAlert.textContent = lockMessage;
+      confirmLockAlert.classList.toggle("visible", Boolean(lockBlocked && lockMessage));
+      confirmCallback = lockBlocked ? null : onConfirm;
+      confirmOverlay.classList.add("open");
+    }
+
+    function closeConfirmModal() {
+      confirmOverlay.classList.remove("open");
+      confirmCallback = null;
+    }
+
+    // Inline Quick Video Preview Modal inside Shadow DOM
+    const previewTitle = createEl(doc, "h3", { className: "ppd-preview-title", textContent: "" });
+    const previewVideo = createEl(doc, "video", {
+      className: "ppd-preview-video",
+      controls: "controls",
+      preload: "metadata",
+    });
+    const previewImg = createEl(doc, "img", {
+      className: "ppd-preview-img",
+      alt: "Video thumbnail preview",
+    });
+    const previewNote = createEl(doc, "div", { className: "ppd-preview-note", textContent: "" });
+    let currentPreviewItem = null;
+    const previewRetryBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-info ppd-btn-sm ppd-preview-retry",
+      type: "button",
+      textContent: "Retry Stream",
+      onClick: () => {
+        if (currentPreviewItem) {
+          onRetryPreview(currentPreviewItem);
+        }
+      },
+    });
+
+    const previewMetaName = createEl(doc, "div", { className: "ppd-preview-meta-val", textContent: "" });
+    const previewMetaPath = createEl(doc, "div", { className: "ppd-preview-meta-val", textContent: "" });
+    const previewMetaSize = createEl(doc, "div", { className: "ppd-preview-meta-val", textContent: "" });
+    const previewMetaDuration = createEl(doc, "div", { className: "ppd-preview-meta-val", textContent: "" });
+    const previewMetaRes = createEl(doc, "div", { className: "ppd-preview-meta-val", textContent: "" });
+    const previewMetaDhash = createEl(doc, "div", { className: "ppd-preview-meta-val", textContent: "" });
+
+    function resetPreviewVideo() {
+      try {
+        previewVideo.pause();
+      } catch {
+        // ignore pause errors
+      }
+      previewVideo.removeAttribute("src");
+      previewVideo.src = "";
+      try {
+        previewVideo.load();
+      } catch {
+        // ignore load errors
+      }
+      previewVideo.classList.remove("visible");
+    }
+
+    previewVideo.addEventListener("error", () => {
+      if (!previewVideo.classList.contains("visible")) return;
+      resetPreviewVideo();
+      previewRetryBtn.classList.add("visible");
+      previewNote.textContent =
+        "Video stream expired or format unsupported by browser — click Retry Stream to fetch a fresh signed link, or use Open Folder to play in PikPak.";
+    });
+
+    function renderPreviewMeta(item) {
+      previewTitle.textContent = item && item.name ? item.name : "Quick Preview";
+      previewMetaName.textContent = (item && item.name) || "--";
+      previewMetaPath.textContent = (item && item.path) || "--";
+      previewMetaSize.textContent = formatByteSize(item ? item.size : 0);
+      previewMetaDuration.textContent = formatDurationLabel(item ? item.duration : null);
+      previewMetaRes.textContent =
+        item && item.width && item.height ? `${item.width}x${item.height}` : "--";
+      previewMetaDhash.textContent = (item && item.dhash) || "--";
+    }
+
+    function closePreviewModal() {
+      const wasOpen = previewOverlay.classList.contains("open");
+      currentPreviewItem = null;
+      resetPreviewVideo();
+      previewImg.removeAttribute("src");
+      previewImg.classList.remove("visible");
+      previewRetryBtn.classList.remove("visible");
+      previewNote.textContent = "";
+      previewOverlay.classList.remove("open");
+      if (wasOpen) {
+        onClosePreview();
+      }
+    }
+
+    function openPreviewModal(item) {
+      currentPreviewItem = item || null;
+      resetPreviewVideo();
+      previewRetryBtn.classList.remove("visible");
+      renderPreviewMeta(item);
+      if (item && typeof item.thumbnail_link === "string" && item.thumbnail_link.startsWith("https://")) {
+        previewImg.src = item.thumbnail_link;
+        previewImg.classList.add("visible");
+      } else {
+        previewImg.removeAttribute("src");
+        previewImg.classList.remove("visible");
+      }
+      previewNote.textContent = "Loading video stream from PikPak...";
+      previewOverlay.classList.add("open");
+    }
+
+    function setPreviewDetail({ item = null, streamUrl = "", thumbnailUrl = "", error = "" } = {}) {
+      if (item) {
+        currentPreviewItem = item;
+        renderPreviewMeta(item);
+      }
+      if (typeof thumbnailUrl === "string" && thumbnailUrl.startsWith("https://")) {
+        previewImg.src = thumbnailUrl;
+        previewImg.classList.add("visible");
+      }
+      if (error) {
+        resetPreviewVideo();
+        previewRetryBtn.classList.add("visible");
+        previewNote.textContent = `Stream unavailable (${error}) — click Retry Stream to request a fresh link, or inspect thumbnail preview below.`;
+        return;
+      }
+      if (typeof streamUrl === "string" && streamUrl.startsWith("https://")) {
+        previewRetryBtn.classList.remove("visible");
+        previewVideo.src = streamUrl;
+        previewVideo.classList.add("visible");
+        previewNote.textContent = "";
+      } else {
+        resetPreviewVideo();
+        previewRetryBtn.classList.add("visible");
+        previewNote.textContent =
+          "No playable HTTPS stream returned (file may be non-video or transcoding unavailable) — showing thumbnail preview only.";
+      }
+    }
+
+    const previewCloseBtn = createEl(doc, "button", {
+      className: "ppd-close",
+      type: "button",
+      title: "Close preview",
+      textContent: "×",
+      onClick: closePreviewModal,
+    });
+
+    const previewOverlay = createEl(
+      doc,
+      "div",
+      {
+        className: "ppd-preview-overlay",
+        onClick: (ev) => {
+          if (ev.target === previewOverlay) closePreviewModal();
+        },
+      },
+      [
+        createEl(doc, "div", { className: "ppd-preview-dialog" }, [
+          createEl(doc, "div", { className: "ppd-preview-header" }, [previewTitle, previewCloseBtn]),
+          createEl(doc, "div", { className: "ppd-preview-stage" }, [
+            previewVideo,
+            previewImg,
+            previewNote,
+            previewRetryBtn,
+          ]),
+          createEl(doc, "div", { className: "ppd-preview-meta" }, [
+            createEl(doc, "div", { className: "ppd-preview-meta-row full" }, [
+              createEl(doc, "span", { className: "ppd-label", textContent: "Filename" }),
+              previewMetaName,
+            ]),
+            createEl(doc, "div", { className: "ppd-preview-meta-row full" }, [
+              createEl(doc, "span", { className: "ppd-label", textContent: "Full Path" }),
+              previewMetaPath,
+            ]),
+            createEl(doc, "div", { className: "ppd-preview-meta-row" }, [
+              createEl(doc, "span", { className: "ppd-label", textContent: "Size" }),
+              previewMetaSize,
+            ]),
+            createEl(doc, "div", { className: "ppd-preview-meta-row" }, [
+              createEl(doc, "span", { className: "ppd-label", textContent: "Duration" }),
+              previewMetaDuration,
+            ]),
+            createEl(doc, "div", { className: "ppd-preview-meta-row" }, [
+              createEl(doc, "span", { className: "ppd-label", textContent: "Resolution" }),
+              previewMetaRes,
+            ]),
+            createEl(doc, "div", { className: "ppd-preview-meta-row" }, [
+              createEl(doc, "span", { className: "ppd-label", textContent: "Visual dHash" }),
+              previewMetaDhash,
+            ]),
+          ]),
+        ]),
+      ]
+    );
+
+    const closeModal = () => {
+      closePreviewModal();
+      backdrop.classList.remove("open");
+    };
+    const openModal = () => backdrop.classList.add("open");
+
+    const closeBtn = createEl(doc, "button", {
+      className: "ppd-close",
+      type: "button",
+      title: "Close",
+      textContent: "×",
+      onClick: closeModal,
+    });
+
+    const modal = createEl(doc, "div", { className: "ppd-modal" }, [
+      createEl(doc, "div", { className: "ppd-header" }, [
+        createEl(doc, "div", { className: "ppd-title-wrap" }, [
+          createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.0" }),
+          cachedBadge,
+          recoverableBadge,
+          selectedBadge,
+        ]),
+        closeBtn,
+      ]),
+      createEl(doc, "div", { className: "ppd-body" }, [
+        authBanner,
+        statusLine,
+        createEl(doc, "div", { className: "ppd-card" }, [
+          createEl(doc, "div", { className: "ppd-card-header" }, [
+            createEl(doc, "h3", { className: "ppd-card-title", textContent: "Scan & IndexedDB Cache" }),
+            toggleScanBtn,
+          ]),
+          scanBody,
+        ]),
+        createEl(doc, "div", { className: "ppd-card" }, [
+          createEl(doc, "div", { className: "ppd-card-header" }, [
+            createEl(doc, "h3", { className: "ppd-card-title", textContent: "Duplicate Review & Filters" }),
+            tabsRow,
+          ]),
+          createEl(doc, "div", { className: "ppd-row" }, [
+            createEl(doc, "div", { className: "ppd-field" }, [
+              createEl(doc, "label", { className: "ppd-label", textContent: "Preset" }),
+              presetSelect,
+            ]),
+            createEl(doc, "div", { className: "ppd-field" }, [
+              createEl(doc, "label", { className: "ppd-label", textContent: "Keyword" }),
+              keywordInput,
+            ]),
+            createEl(doc, "div", { className: "ppd-field" }, [
+              createEl(doc, "label", { className: "ppd-label", textContent: "Min Size (MB)" }),
+              minSizeInput,
+            ]),
+            createEl(doc, "div", { className: "ppd-field" }, [
+              createEl(doc, "label", { className: "ppd-label", textContent: "Folder Filter" }),
+              folderFilterInput,
+            ]),
+            createEl(doc, "div", { className: "ppd-field" }, [
+              createEl(doc, "label", { className: "ppd-label", textContent: "Per-Group Sort" }),
+              sortSelect,
+            ]),
+          ]),
+          createEl(doc, "div", { className: "ppd-row" }, [
+            keepRuleSelect,
+            preferredFolderInput,
+            autoSelectExactBtn,
+            autoSelectTabBtn,
+            selectByFolderBtn,
+            invertSelBtn,
+            clearSelBtn,
+          ]),
+          createEl(doc, "div", { className: "ppd-row" }, [
+            quarantineBtn,
+            trashBtn,
+            undoMoveBtn,
+            downloadReceiptBtn,
+            cancelActionBtn,
+            toggleProtectedBtn,
+          ]),
+          protectedPanel,
+          dhashBar,
+        ]),
+        groupsContainer,
+      ]),
+      confirmOverlay,
+      previewOverlay,
+    ]);
+
+    const backdrop = createEl(
+      doc,
+      "div",
+      {
+        className: "ppd-backdrop",
+        onClick: (ev) => {
+          if (ev.target === backdrop) closeModal();
+        },
+      },
+      [modal]
+    );
+
+    const launcher = createEl(doc, "button", {
+      id: "ppd-v2-launcher",
+      className: "ppd-launcher",
+      type: "button",
+      textContent: "PikPak Dedupe",
+      onClick: openModal,
+    });
+
+    shadow.appendChild(launcher);
+    shadow.appendChild(backdrop);
+
+    function mount(parent = doc.body) {
+      if (parent && !host.isConnected) {
+        parent.appendChild(host);
+      }
+    }
+
+    function setStatus(text) {
+      statusLine.textContent = text;
+    }
+
+    function setProgress({ foldersScanned = 0, foldersQueued = 0, filesFound = 0 } = {}) {
+      statFolders.textContent = String(foldersScanned);
+      statQueued.textContent = String(foldersQueued);
+      statFiles.textContent = String(filesFound);
+    }
+
+    function setScanState(state) {
+      const running = state === "running";
+      const paused = state === "paused" || state === "paused-auth";
+      const active = running || paused;
+
+      startBtn.disabled = active;
+      scopeSelect.disabled = active;
+      concurrencySelect.disabled = active;
+      delayInput.disabled = active;
+      folderIdInput.disabled = active || scopeSelect.value === "full";
+
+      pauseBtn.disabled = !running;
+      resumeBtn.disabled = !paused;
+      cancelBtn.disabled = !active;
+    }
+
+    function setActionRunning(running) {
+      cancelActionBtn.disabled = !running;
+      if (running) {
+        quarantineBtn.disabled = true;
+        trashBtn.disabled = true;
+        undoMoveBtn.disabled = true;
+      }
+    }
+
+    function showAuthPause(message) {
+      authText.textContent =
+        `Paused: ${message}. Refresh or interact with PikPak in another tab/window to renew session/captcha tokens, then click Retry.`;
+      authBanner.classList.add("visible");
+    }
+
+    function hideAuthPause() {
+      authBanner.classList.remove("visible");
+    }
+
+    function setCacheCount(count, lastScanMeta = null) {
+      cachedBadge.textContent = `Cached: ${count} files`;
+      const metaSuffix =
+        lastScanMeta && lastScanMeta.updatedAt
+          ? ` • Last scan: ${lastScanMeta.updatedAt} (${lastScanMeta.scope || "unknown"})`
+          : "";
+      cacheSummary.textContent = `IndexedDB cache: ${count} files${metaSuffix}`;
+    }
+
+    function setDetectedFolderId(id) {
+      if (!folderIdInput.value && id) {
+        folderIdInput.value = id;
+      }
+    }
+
+    function setHashState(state) {
+      const running = state === "running";
+      const paused = state === "paused";
+      const active = running || paused;
+      hashStartBtn.disabled = active;
+      hashPauseBtn.disabled = !running;
+      hashResumeBtn.disabled = !paused;
+      hashCancelBtn.disabled = !active;
+    }
+
+    function setHashProgress({
+      state = "idle",
+      totalEligible = 0,
+      processed = 0,
+      hashed = 0,
+      cached = 0,
+      skipped = 0,
+      failed = 0,
+    } = {}) {
+      const pct =
+        totalEligible > 0
+          ? Math.min(100, Math.round((processed / totalEligible) * 100))
+          : state === "completed"
+          ? 100
+          : 0;
+      hashProgressFill.style.width = `${pct}%`;
+      hashProgressText.textContent = `Visual dHash (${state}): ${processed}/${totalEligible} • Hashed: ${hashed} • Cached: ${cached} • Skipped: ${skipped} • Failed: ${failed}`;
+    }
+
+    function setTierCounts({
+      all = 0,
+      exact = 0,
+      visual = 0,
+      duration = 0,
+      name = 0,
+      folders = 0,
+    } = {}) {
+      tierTabs.all.textContent = `All (${all})`;
+      tierTabs.exact.textContent = `Exact T1 (${exact})`;
+      tierTabs.visual.textContent = `Visual (dHash) (${visual})`;
+      tierTabs.duration.textContent = `Duration T3 (${duration})`;
+      tierTabs.name.textContent = `Name T4 (${name})`;
+      tierTabs.folders.textContent = `Folders (${folders})`;
+      statGroups.textContent = String(all);
+    }
+
+    function setRecoverableSummary(bytes = 0) {
+      recoverableBadge.textContent = `Recoverable: ${formatByteSize(bytes)}`;
+    }
+
+    function setProtectedFolders(folders = []) {
+      const list = Array.isArray(folders) ? folders : [];
+      toggleProtectedBtn.textContent = `Protected Folders (${list.length})`;
+      while (protectedChips.firstChild) {
+        protectedChips.removeChild(protectedChips.firstChild);
+      }
+      if (list.length === 0) {
+        protectedChips.appendChild(
+          createEl(doc, "span", {
+            className: "ppd-label",
+            textContent: "No protected folders configured yet. Files in protected folders are never auto-selected.",
+          })
+        );
+        return;
+      }
+      for (const prefix of list) {
+        const removeBtn = createEl(doc, "button", {
+          className: "ppd-chip-remove",
+          type: "button",
+          title: `Remove ${prefix}`,
+          textContent: "×",
+          onClick: () => onRemoveProtectedFolder(prefix),
+        });
+        protectedChips.appendChild(
+          createEl(doc, "span", { className: "ppd-chip" }, [prefix, removeBtn])
+        );
+      }
+    }
+
+    function buildPaginationBar(win) {
+      const prevBtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-sm",
+        type: "button",
+        textContent: "← Prev",
+        disabled: !win.hasPrev,
+        onClick: () => onPageChange(win.page - 1),
+      });
+      const nextBtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-sm",
+        type: "button",
+        textContent: "Next →",
+        disabled: !win.hasNext,
+        onClick: () => onPageChange(win.page + 1),
+      });
+      const startNum = win.totalItems === 0 ? 0 : win.startIndex + 1;
+      const info = createEl(doc, "span", {
+        className: "ppd-page-info",
+        textContent: `Page ${win.page} / ${win.totalPages} (showing ${startNum}–${win.endIndex} of ${win.totalItems})`,
+      });
+      return createEl(doc, "div", { className: "ppd-pagination" }, [prevBtn, info, nextBtn]);
+    }
+
+    function renderFolderCard(fg, protectedFolders, selectedSet) {
+      const protA = isPathProtected(fg.folderA.path, protectedFolders);
+      const protB = isPathProtected(fg.folderB.path, protectedFolders);
+      const jaccardPct = Math.round((Number(fg.jaccard) || 0) * 100);
+      const containmentPct = Math.round((Number(fg.containment) || 0) * 100);
+      const selectedInB = (fg.sharedFilesB || []).filter((f) => selectedSet.has(f.id)).length;
+      const selectableInB = (fg.sharedFilesB || []).filter(
+        (f) => !isPathProtected(f, protectedFolders)
+      ).length;
+
+      const headerLeft = createEl(doc, "div", { className: "ppd-group-title" }, [
+        createEl(doc, "span", {
+          className: "ppd-tier-badge ppd-tier-folders",
+          textContent: "FOLDERS",
+        }),
+        createEl(doc, "span", {
+          textContent: `${fg.sharedHashCount} shared file(s) • Jaccard ${jaccardPct}% • Containment ${containmentPct}%`,
+        }),
+      ]);
+
+      const headerRight = createEl(doc, "div", {
+        className: "ppd-group-meta",
+        textContent: `Recoverable: ${formatByteSize(fg.recoverableBytes)}${selectedInB > 0 ? ` • ${selectedInB} selected` : ""}`,
+      });
+
+      const folderATitle = createEl(doc, "div", { className: "ppd-row" }, [
+        createEl(doc, "span", { className: "ppd-label", textContent: "Folder A (Reference)" }),
+        protA ? createEl(doc, "span", { className: "ppd-protected-badge", textContent: "PROTECTED" }) : null,
+      ]);
+      const folderBTitle = createEl(doc, "div", { className: "ppd-row" }, [
+        createEl(doc, "span", { className: "ppd-label", textContent: "Folder B (Overlap Copy)" }),
+        protB ? createEl(doc, "span", { className: "ppd-protected-badge", textContent: "PROTECTED" }) : null,
+      ]);
+
+      const folderABox = createEl(doc, "div", { className: "ppd-folder-box" }, [
+        folderATitle,
+        createEl(doc, "div", { className: "ppd-folder-path", textContent: fg.folderA.path }),
+        createEl(doc, "div", {
+          className: "ppd-group-meta",
+          textContent: `${fg.folderA.fileCount} files (${fg.folderA.uniqueHashCount} unique hashes) • ${formatByteSize(fg.folderA.totalBytes)}`,
+        }),
+      ]);
+
+      const folderBBox = createEl(doc, "div", { className: "ppd-folder-box" }, [
+        folderBTitle,
+        createEl(doc, "div", { className: "ppd-folder-path", textContent: fg.folderB.path }),
+        createEl(doc, "div", {
+          className: "ppd-group-meta",
+          textContent: `${fg.folderB.fileCount} files (${fg.folderB.uniqueHashCount} unique hashes) • ${formatByteSize(fg.folderB.totalBytes)}`,
+        }),
+      ]);
+
+      const sampleNames = (fg.sharedFilesB || [])
+        .slice(0, 5)
+        .map((f) => f.name)
+        .join(", ");
+      const remaining = Math.max(0, (fg.sharedFilesB || []).length - 5);
+      const sampleText = sampleNames
+        ? `Shared copies in Folder B: ${sampleNames}${remaining > 0 ? ` (+${remaining} more)` : ""}`
+        : "";
+
+      const selectBBtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-info ppd-btn-sm",
+        type: "button",
+        textContent: protB || selectableInB === 0 ? "Folder B Protected" : `Select shared copies in Folder B (${selectableInB})`,
+        disabled: protB || selectableInB === 0,
+        onClick: () => onSelectFolderOverlap(fg),
+      });
+
+      const actionButtons = [selectBBtn];
+      if (!protA && fg.folderA.path && fg.folderA.path !== "/") {
+        actionButtons.push(
+          createEl(doc, "button", {
+            className: "ppd-btn ppd-btn-sm",
+            type: "button",
+            textContent: "Protect Folder A",
+            onClick: () => onAddProtectedFolder(fg.folderA.path),
+          })
+        );
+      }
+      if (!protB && fg.folderB.path && fg.folderB.path !== "/") {
+        actionButtons.push(
+          createEl(doc, "button", {
+            className: "ppd-btn ppd-btn-sm",
+            type: "button",
+            textContent: "Protect Folder B",
+            onClick: () => onAddProtectedFolder(fg.folderB.path),
+          })
+        );
+      }
+
+      return createEl(doc, "div", { className: "ppd-group-card" }, [
+        createEl(doc, "div", { className: "ppd-group-header" }, [headerLeft, headerRight]),
+        createEl(doc, "div", { className: "ppd-folder-card-body" }, [
+          createEl(doc, "div", { className: "ppd-folder-pair" }, [folderABox, folderBBox]),
+          sampleText ? createEl(doc, "div", { className: "ppd-folder-samples", textContent: sampleText }) : null,
+          createEl(doc, "div", { className: "ppd-row" }, actionButtons),
+        ]),
+      ]);
+    }
+
+    function renderGroups({
+      groups = [],
+      folderGroups = [],
+      tier = activeTier,
+      page = 1,
+      pageSize = DEFAULT_GROUP_PAGE_SIZE,
+      totalCachedFiles = 0,
+      totalAllGroups = 0,
+      protectedFolders = [],
+      selectedSet = new Set(),
+      offendingGroupKeys = [],
+      sortItemsFn = (items) => items,
+    } = {}) {
+      while (groupsContainer.firstChild) {
+        groupsContainer.removeChild(groupsContainer.firstChild);
+      }
+
+      const isFolderTab = tier === "folders";
+      const sourceList = isFolderTab ? folderGroups || [] : groups || [];
+
+      if (!sourceList || sourceList.length === 0) {
+        let emptyMsg = "No duplicate groups match the current tab and filters. Try clearing filters or switching presets.";
+        if (totalCachedFiles === 0) {
+          emptyMsg = "No cached files yet. Run a scan or import a cached JSON file.";
+        } else if (isFolderTab) {
+          emptyMsg =
+            "No overlapping duplicate folders found at the current preset threshold (folders need at least 2 hashed files and cannot be parent/subfolder pairs).";
+        } else if (totalAllGroups === 0) {
+          emptyMsg = `No duplicate groups found across ${totalCachedFiles} cached file(s).`;
+        }
+
+        groupsContainer.appendChild(
+          createEl(doc, "div", {
+            className: "ppd-empty",
+            textContent: emptyMsg,
+          })
+        );
+        return;
+      }
+
+      const win = sliceGroupWindow(sourceList, { page, pageSize });
+      const frag = doc.createDocumentFragment();
+
+      if (win.totalPages > 1) {
+        frag.appendChild(buildPaginationBar(win));
+      }
+
+      if (isFolderTab) {
+        for (const fg of win.items) {
+          frag.appendChild(renderFolderCard(fg, protectedFolders, selectedSet));
+        }
+      } else {
+        const offendingSet = new Set(offendingGroupKeys || []);
+        for (const group of win.items) {
+          const isLocked = offendingSet.has(group.key);
+          const tierBadgeClass =
+            group.tier === "exact"
+              ? "ppd-tier-badge ppd-tier-exact"
+              : group.tier === "visual"
+              ? "ppd-tier-badge ppd-tier-visual"
+              : group.tier === "duration"
+              ? "ppd-tier-badge ppd-tier-duration"
+              : "ppd-tier-badge ppd-tier-name";
+
+          const headerLeft = createEl(doc, "div", { className: "ppd-group-title" }, [
+            createEl(doc, "span", {
+              className: tierBadgeClass,
+              textContent: group.tier.toUpperCase(),
+            }),
+            createEl(doc, "span", { textContent: group.label }),
+          ]);
+
+          if (isLocked) {
+            headerLeft.appendChild(
+              createEl(doc, "span", {
+                className: "ppd-lock-badge",
+                textContent: "ALL COPIES SELECTED (BLOCKED)",
+              })
+            );
+          }
+
+          const headerRight = createEl(doc, "div", {
+            className: "ppd-group-meta",
+            textContent: `${group.count} items • Recoverable: ${formatByteSize(group.recoverableBytes)}`,
+          });
+
+          const card = createEl(
+            doc,
+            "div",
+            { className: `ppd-group-card${isLocked ? " locked-error" : ""}` },
+            [createEl(doc, "div", { className: "ppd-group-header" }, [headerLeft, headerRight])]
+          );
+
+          const orderedItems = sortItemsFn(group.items);
+          for (const item of orderedItems) {
+            const itemProtected = isPathProtected(item, protectedFolders);
+            const checked = !itemProtected && selectedSet.has(item.id);
+            const checkbox = createEl(doc, "input", {
+              type: "checkbox",
+              checked,
+              disabled: itemProtected,
+              title: itemProtected
+                ? "Protected folder — remove from Protected Folders to select"
+                : "Select file",
+              onChange: () => onToggleItem(item.id, checkbox.checked),
+            });
+
+            let thumbNode;
+            if (typeof item.thumbnail_link === "string" && item.thumbnail_link.startsWith("https://")) {
+              thumbNode = createEl(doc, "img", {
+                className: "ppd-thumb",
+                src: item.thumbnail_link,
+                alt: "",
+                title: "Quick Preview",
+                loading: "lazy",
+                onClick: () => onPreviewItem(item),
+              });
+            } else {
+              thumbNode = createEl(doc, "div", {
+                className: "ppd-thumb-placeholder",
+                title: "Quick Preview",
+                textContent: item.file_extension ? item.file_extension.toUpperCase() : "FILE",
+                onClick: () => onPreviewItem(item),
+              });
+            }
+
+            const resText =
+              item.width && item.height ? `${item.width}x${item.height}` : "--";
+            const shortHash = item.hash ? item.hash.slice(0, 10) : "no-hash";
+
+            const metaChildren = [
+              createEl(doc, "span", { textContent: formatByteSize(item.size) }),
+              createEl(doc, "span", { textContent: `Dur: ${formatDurationLabel(item.duration)}` }),
+              createEl(doc, "span", { textContent: `Res: ${resText}` }),
+              createEl(doc, "span", { textContent: `Created: ${formatShortDate(item.created_time)}` }),
+              createEl(doc, "span", { textContent: `Hash: ${shortHash}` }),
+            ];
+            if (item.dhash) {
+              metaChildren.push(createEl(doc, "span", { textContent: `dHash: ${item.dhash.slice(0, 8)}` }));
+            }
+
+            const previewBtn = createEl(doc, "button", {
+              className: "ppd-btn ppd-btn-sm",
+              type: "button",
+              textContent: "Preview",
+              onClick: () => onPreviewItem(item),
+            });
+
+            const itemFolder = extractItemFolderPath(item);
+            const actionsChildren = [previewBtn];
+            if (!itemProtected && itemFolder && itemFolder !== "/") {
+              actionsChildren.push(
+                createEl(doc, "button", {
+                  className: "ppd-btn ppd-btn-sm",
+                  type: "button",
+                  title: `Protect ${itemFolder}`,
+                  textContent: "Protect Folder",
+                  onClick: () => onAddProtectedFolder(itemFolder),
+                })
+              );
+            }
+
+            const openLink = createEl(doc, "a", {
+              className: "ppd-item-link",
+              href: buildOpenFolderHref(appOrigin, item.parent_id),
+              target: "_blank",
+              rel: "noopener noreferrer",
+              textContent: "Open Folder",
+            });
+            actionsChildren.push(openLink);
+
+            const nameLineChildren = [
+              createEl(doc, "div", { className: "ppd-item-name", title: item.name, textContent: item.name }),
+            ];
+            if (itemProtected) {
+              nameLineChildren.push(
+                createEl(doc, "span", { className: "ppd-protected-badge", textContent: "PROTECTED" })
+              );
+            }
+
+            const row = createEl(
+              doc,
+              "div",
+              {
+                className: `ppd-item-row${checked ? " selected" : ""}${itemProtected ? " protected-row" : ""}`,
+              },
+              [
+                checkbox,
+                thumbNode,
+                createEl(doc, "div", { className: "ppd-item-main" }, [
+                  createEl(doc, "div", { className: "ppd-item-name-line" }, nameLineChildren),
+                  createEl(doc, "div", { className: "ppd-item-path", title: item.path, textContent: item.path }),
+                  createEl(doc, "div", { className: "ppd-item-meta" }, metaChildren),
+                ]),
+                createEl(doc, "div", { className: "ppd-item-actions" }, actionsChildren),
+              ]
+            );
+            card.appendChild(row);
+          }
+
+          frag.appendChild(card);
+        }
+      }
+
+      if (win.totalPages > 1) {
+        frag.appendChild(buildPaginationBar(win));
+      }
+
+      groupsContainer.appendChild(frag);
+    }
+
+    return {
+      host,
+      shadow,
+      mount,
+      openModal,
+      closeModal,
+      setStatus,
+      setProgress,
+      setScanState,
+      setHashState,
+      setHashProgress,
+      setActionRunning,
+      showAuthPause,
+      hideAuthPause,
+      setCacheCount,
+      setDetectedFolderId,
+      setTierCounts,
+      setRecoverableSummary,
+      setProtectedFolders,
+      setSelectionSummary,
+      setLatestReceipt,
+      renderGroups,
+      openConfirmModal,
+      closeConfirmModal,
+      openPreviewModal,
+      setPreviewDetail,
+      closePreviewModal,
+    };
+  }
+
+  // === MODULE: src/main.js ===
+  function triggerJsonDownload(filename, dataObj) {
+    const blob = new Blob([JSON.stringify(dataObj, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function initApp() {
+    if (typeof window === "undefined" || typeof document === "undefined") return null;
+
+    const apiBase = resolveApiBase(window.location.hostname);
+    if (!apiBase) return null;
+
+    if (document.getElementById("ppd-v2-host")) return null;
+
+    const cacheDb = createCacheDb();
+    const selection = createSelectionManager();
+    let activeCrawler = null;
+    let activeActionController = null;
+    let activeHasher = null;
+    let activePreviewController = null;
+    let activePreviewFileId = null;
+    let cachedFiles = [];
+    let quarantineFolderId = "";
+    let protectedFolders = [];
+    let currentPage = 1;
+    let detectionResult = detectDuplicateGroups([], { preset: "balanced" });
+    let latestReceipt = null;
+    let offendingGroupKeys = [];
+
+    const filterState = {
+      tier: "all",
+      preset: "balanced",
+      dhashThreshold: null,
+      visualDurationGuard: true,
+      keyword: "",
+      minSizeMb: 0,
+      folderQuery: "",
+      sortBy: "size",
+    };
+
+    function runDetectionAndPruneSelection() {
+      detectionResult = detectDuplicateGroups(cachedFiles, {
+        preset: filterState.preset,
+        dhashThreshold: filterState.dhashThreshold,
+        visualDurationGuard: filterState.visualDurationGuard,
+        quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+        excludeParentIds: quarantineFolderId ? [quarantineFolderId] : [],
+        protectedFolders,
+      });
+      const groupIdSet = new Set();
+      for (const group of detectionResult.groups) {
+        for (const item of group.items) {
+          groupIdSet.add(item.id);
+        }
+      }
+      selection.pruneToValidIds(groupIdSet);
+      selection.deselectProtected(cachedFiles, protectedFolders);
+    }
+
+    function getVisibleGroups() {
+      return filterDuplicateGroups(detectionResult.groups, {
+        tier: filterState.tier === "folders" ? "all" : filterState.tier,
+        keyword: filterState.keyword,
+        minSizeBytes: Math.round((Number(filterState.minSizeMb) || 0) * 1024 * 1024),
+        folderQuery: filterState.folderQuery,
+      });
+    }
+
+    function getVisibleFolderGroups() {
+      return filterFolderGroups(detectionResult.folderGroups || [], {
+        keyword: filterState.keyword,
+        minSizeBytes: Math.round((Number(filterState.minSizeMb) || 0) * 1024 * 1024),
+        folderQuery: filterState.folderQuery,
+      });
+    }
+
+    function renderReviewState(ui) {
+      const lockCheck = selection.checkLock(detectionResult.groups);
+      offendingGroupKeys = lockCheck.offendingGroupKeys;
+
+      const visibleGroups = getVisibleGroups();
+      const visibleFolderGroups = getVisibleFolderGroups();
+      const activeList = filterState.tier === "folders" ? visibleFolderGroups : visibleGroups;
+      const clampedWindow = sliceGroupWindow(activeList, {
+        page: currentPage,
+        pageSize: DEFAULT_GROUP_PAGE_SIZE,
+      });
+      currentPage = clampedWindow.page;
+
+      ui.setTierCounts({
+        all: detectionResult.stats.totalGroups,
+        exact: detectionResult.stats.exactGroups,
+        visual: detectionResult.stats.visualGroups,
+        duration: detectionResult.stats.durationGroups,
+        name: detectionResult.stats.nameGroups,
+        folders: detectionResult.stats.folderGroups || 0,
+      });
+      ui.setRecoverableSummary(detectionResult.stats.recoverableBytes || 0);
+      ui.setProtectedFolders(protectedFolders);
+      ui.setSelectionSummary({
+        selectedCount: lockCheck.selectedCount,
+        totalBytes: lockCheck.totalBytes,
+        actionRunning: Boolean(activeActionController),
+      });
+      ui.setLatestReceipt(latestReceipt, { actionRunning: Boolean(activeActionController) });
+      ui.renderGroups({
+        groups: visibleGroups,
+        folderGroups: visibleFolderGroups,
+        tier: filterState.tier,
+        page: currentPage,
+        pageSize: DEFAULT_GROUP_PAGE_SIZE,
+        totalCachedFiles: cachedFiles.length,
+        totalAllGroups: detectionResult.stats.totalGroups,
+        protectedFolders,
+        selectedSet: selection.selectedIds,
+        offendingGroupKeys,
+        sortItemsFn: (items) => sortDuplicateItems(items, filterState.sortBy),
+      });
+    }
+
+    async function recomputeFromCache(ui) {
+      try {
+        const [files, lastScan, receipt, storedQuarantineId, storedProtected] = await Promise.all([
+          cacheDb.getAllFiles(),
+          cacheDb.getMeta("lastScan"),
+          cacheDb.getLatestReceipt(),
+          cacheDb.getMeta("quarantineFolderId"),
+          cacheDb.getProtectedFolders(),
+        ]);
+        cachedFiles = files;
+        latestReceipt = receipt;
+        quarantineFolderId = typeof storedQuarantineId === "string" ? storedQuarantineId : "";
+        protectedFolders = normalizeProtectedFolders(storedProtected);
+        ui.setCacheCount(files.length, lastScan);
+
+        runDetectionAndPruneSelection();
+        renderReviewState(ui);
+      } catch (err) {
+        ui.setStatus(`Cache read warning: ${err.message}`);
+      }
+    }
+
+    async function executeQuarantineMove(ui, selectedItems) {
+      activeActionController = createActionController();
+      ui.setActionRunning(true);
+      ui.hideAuthPause();
+      ui.setStatus(`Finding or creating quarantine folder '${DEFAULT_QUARANTINE_FOLDER_NAME}'...`);
+
+      const commonCallbacks = {
+        apiBase,
+        controller: activeActionController,
+        onRetry({ attempt, maxRetries, delayMs, status }) {
+          ui.setStatus(
+            `Batch move rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+          );
+        },
+        onAuthPause({ message }) {
+          ui.showAuthPause(message);
+          ui.setStatus("Batch move paused: waiting for refreshed PikPak session/captcha.");
+        },
+      };
+
+      let plannedReceipt = null;
+      let movedIds = [];
+      let quarantineFolder = null;
+
+      try {
+        quarantineFolder = await findOrCreateQuarantineFolder({
+          ...commonCallbacks,
+          name: DEFAULT_QUARANTINE_FOLDER_NAME,
+        });
+        quarantineFolderId = quarantineFolder.id;
+        await cacheDb.setMeta("quarantineFolderId", quarantineFolder.id);
+
+        plannedReceipt = buildMoveReceipt({
+          targetFolderId: quarantineFolder.id,
+          items: selectedItems,
+          status: "in_progress",
+        });
+
+        // Persist initial receipt before moving, then update progressively after each chunk
+        await cacheDb.saveReceipt(plannedReceipt);
+
+        ui.setStatus(`Moving ${selectedItems.length} files to ${quarantineFolder.name}...`);
+        const moveRes = await batchMoveFiles({
+          ...commonCallbacks,
+          ids: selectedItems.map((i) => i.id),
+          targetParentId: quarantineFolder.id,
+          async onChunkSuccess(_chunk, confirmedMovedIds) {
+            await cacheDb.saveReceipt(
+              filterReceiptToMovedIds(plannedReceipt, confirmedMovedIds, { status: "in_progress" })
+            );
+          },
+          onProgress({ processed, total, chunkIndex, chunkCount }) {
+            ui.setStatus(
+              `Quarantining: ${processed}/${total} files moved (chunk ${chunkIndex}/${chunkCount})...`
+            );
+          },
+        });
+
+        movedIds = moveRes.movedIds;
+
+        // Finalize receipt to actually moved IDs and download JSON once final set is known
+        if (movedIds.length === 0) {
+          await cacheDb.deleteReceipt(plannedReceipt.receiptId);
+        } else {
+          const finalReceipt = filterReceiptToMovedIds(plannedReceipt, movedIds, {
+            status: moveRes.cancelled ? "partial_cancelled" : "completed",
+          });
+          await cacheDb.saveReceipt(finalReceipt);
+          triggerJsonDownload(`${finalReceipt.receiptId}.json`, finalReceipt);
+        }
+
+        if (movedIds.length > 0) {
+          const movedSet = new Set(movedIds);
+          const locationUpdates = selectedItems
+            .filter((item) => movedSet.has(item.id))
+            .map((item) => ({
+              id: item.id,
+              parent_id: quarantineFolder.id,
+              path: `/${quarantineFolder.name}/${item.name}`,
+            }));
+          await cacheDb.updateFilesLocation(locationUpdates);
+          for (const id of movedIds) selection.setSelected(id, false);
+        }
+
+        ui.hideAuthPause();
+        ui.setStatus(
+          moveRes.cancelled
+            ? `Quarantine cancelled after moving ${movedIds.length}/${selectedItems.length} files. Undo receipt updated to moved files only.`
+            : `Quarantined ${movedIds.length} files to ${quarantineFolder.name}. 1-Click Undo is ready.`
+        );
+      } catch (err) {
+        movedIds = Array.isArray(err.movedIds) ? err.movedIds : movedIds;
+        const isNetworkMidFlight = (!err || !err.status || err.status === 0) && err?.name !== "AbortError";
+        const uncertainIds =
+          isNetworkMidFlight && Array.isArray(err.failedChunkIds) ? err.failedChunkIds : [];
+
+        if (plannedReceipt) {
+          if (movedIds.length === 0 && uncertainIds.length === 0) {
+            await cacheDb.deleteReceipt(plannedReceipt.receiptId);
+          } else {
+            const finalReceipt = filterReceiptToMovedIds(plannedReceipt, movedIds, {
+              status: "partial_error",
+              uncertainIds,
+            });
+            await cacheDb.saveReceipt(finalReceipt);
+            triggerJsonDownload(`${finalReceipt.receiptId}.json`, finalReceipt);
+          }
+        }
+        if (movedIds.length > 0 && quarantineFolder) {
+          const movedSet = new Set(movedIds);
+          await cacheDb.updateFilesLocation(
+            selectedItems
+              .filter((item) => movedSet.has(item.id))
+              .map((item) => ({
+                id: item.id,
+                parent_id: quarantineFolder.id,
+                path: `/${quarantineFolder.name}/${item.name}`,
+              }))
+          );
+          for (const id of movedIds) selection.setSelected(id, false);
+        }
+        ui.setStatus(
+          `Quarantine failed after ${movedIds.length} files: ${err && err.message ? err.message : String(err)}`
+        );
+      } finally {
+        activeActionController = null;
+        ui.setActionRunning(false);
+        await recomputeFromCache(ui);
+      }
+    }
+
+    async function executeBatchTrash(ui, selectedItems) {
+      activeActionController = createActionController();
+      ui.setActionRunning(true);
+      ui.hideAuthPause();
+      ui.setStatus(`Moving ${selectedItems.length} files to PikPak Trash...`);
+
+      let trashedIds = [];
+      try {
+        const res = await batchTrashFiles({
+          apiBase,
+          ids: selectedItems.map((i) => i.id),
+          controller: activeActionController,
+          onRetry({ attempt, maxRetries, delayMs, status }) {
+            ui.setStatus(
+              `Batch trash rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+            );
+          },
+          onAuthPause({ message }) {
+            ui.showAuthPause(message);
+            ui.setStatus("Batch trash paused: waiting for refreshed PikPak session/captcha.");
+          },
+          onProgress({ processed, total, chunkIndex, chunkCount }) {
+            ui.setStatus(
+              `Moving to Trash: ${processed}/${total} files (chunk ${chunkIndex}/${chunkCount})...`
+            );
+          },
+        });
+        trashedIds = res.trashedIds;
+        if (trashedIds.length > 0) {
+          await cacheDb.removeFilesByIds(trashedIds);
+          for (const id of trashedIds) selection.setSelected(id, false);
+        }
+        ui.hideAuthPause();
+        ui.setStatus(
+          res.cancelled
+            ? `Move to Trash cancelled after ${trashedIds.length}/${selectedItems.length} files.`
+            : `Moved ${trashedIds.length} files to PikPak Trash.`
+        );
+      } catch (err) {
+        trashedIds = Array.isArray(err.trashedIds) ? err.trashedIds : trashedIds;
+        if (trashedIds.length > 0) {
+          await cacheDb.removeFilesByIds(trashedIds);
+          for (const id of trashedIds) selection.setSelected(id, false);
+        }
+        ui.setStatus(
+          `Move to Trash failed after ${trashedIds.length} files: ${err && err.message ? err.message : String(err)}`
+        );
+      } finally {
+        activeActionController = null;
+        ui.setActionRunning(false);
+        await recomputeFromCache(ui);
+      }
+    }
+
+    async function executeUndoMove(ui) {
+      if (!latestReceipt || !Array.isArray(latestReceipt.items) || latestReceipt.items.length === 0) {
+        ui.setStatus("No move receipt available to undo.");
+        return;
+      }
+
+      const receiptToUndo = latestReceipt;
+      activeActionController = createActionController();
+      ui.setActionRunning(true);
+      ui.hideAuthPause();
+      ui.setStatus(`Undoing ${receiptToUndo.receiptId} (${receiptToUndo.items.length} files)...`);
+
+      let restoredIds = [];
+      try {
+        const res = await undoMoveReceipt({
+          apiBase,
+          receipt: receiptToUndo,
+          controller: activeActionController,
+          onRetry({ attempt, maxRetries, delayMs, status }) {
+            ui.setStatus(
+              `Undo move rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+            );
+          },
+          onAuthPause({ message }) {
+            ui.showAuthPause(message);
+            ui.setStatus("Undo move paused: waiting for refreshed PikPak session/captcha.");
+          },
+          onProgress({ processed, total, groupIndex, groupCount }) {
+            ui.setStatus(
+              `Restoring files: ${processed}/${total} (folder ${groupIndex}/${groupCount})...`
+            );
+          },
+        });
+        restoredIds = res.restoredIds;
+
+        const restoredSet = new Set(restoredIds);
+        const updates = receiptToUndo.items
+          .filter((it) => restoredSet.has(it.id))
+          .map((it) => ({
+            id: it.id,
+            parent_id: it.original_parent_id || "",
+            path: it.original_path || `/${it.name}`,
+          }));
+        if (updates.length > 0) {
+          await cacheDb.updateFilesLocation(updates);
+        }
+
+        if (res.failedIds.length === 0) {
+          await cacheDb.deleteReceipt(receiptToUndo.receiptId);
+        } else {
+          await cacheDb.saveReceipt(
+            filterReceiptToMovedIds(receiptToUndo, res.failedIds, { status: "partial_undo" })
+          );
+        }
+
+        ui.hideAuthPause();
+        if (res.cancelled) {
+          ui.setStatus(
+            `Undo cancelled after restoring ${restoredIds.length}/${receiptToUndo.items.length} files.`
+          );
+        } else if (Array.isArray(res.failedGroups) && res.failedGroups.length > 0) {
+          ui.setStatus(
+            `Undo restored ${restoredIds.length} files; ${res.failedIds.length} file(s) stayed in quarantine because ${res.failedGroups.length} original folder(s) were deleted (HTTP 404).`
+          );
+        } else {
+          ui.setStatus(
+            `Undo complete: restored ${restoredIds.length} files to their original folders.`
+          );
+        }
+      } catch (err) {
+        restoredIds = Array.isArray(err.restoredIds) ? err.restoredIds : restoredIds;
+        const restoredSet = new Set(restoredIds);
+        if (restoredIds.length > 0) {
+          await cacheDb.updateFilesLocation(
+            receiptToUndo.items
+              .filter((it) => restoredSet.has(it.id))
+              .map((it) => ({
+                id: it.id,
+                parent_id: it.original_parent_id || "",
+                path: it.original_path || `/${it.name}`,
+              }))
+          );
+          const remainingIds = receiptToUndo.items
+            .map((it) => it.id)
+            .filter((id) => !restoredSet.has(id));
+          if (remainingIds.length === 0) {
+            await cacheDb.deleteReceipt(receiptToUndo.receiptId);
+          } else {
+            await cacheDb.saveReceipt(
+              filterReceiptToMovedIds(receiptToUndo, remainingIds, { status: "partial_undo" })
+            );
+          }
+        }
+        ui.setStatus(
+          `Undo failed after restoring ${restoredIds.length} files: ${err && err.message ? err.message : String(err)}`
+        );
+      } finally {
+        activeActionController = null;
+        ui.setActionRunning(false);
+        await recomputeFromCache(ui);
+      }
+    }
+
+    const ui = createShadowUI({
+      doc: document,
+      appOrigin: window.location.origin,
+      initialFolderId: detectCurrentFolderId(window.location),
+      async onStartScan({ scope, folderId, concurrency, delayMs }) {
+        const resolvedFolderId =
+          scope === "full"
+            ? ""
+            : folderId || (scope === "current" ? detectCurrentFolderId(window.location) : "");
+
+        if (scope === "selected" && !resolvedFolderId) {
+          ui.setStatus("Enter a Folder ID for Selected Folder scan.");
+          return;
+        }
+
+        ui.hideAuthPause();
+        ui.setProgress({ foldersScanned: 0, foldersQueued: 1, filesFound: 0 });
+        ui.setScanState("running");
+        ui.setStatus(
+          scope === "full"
+            ? "Starting Full Drive scan (clearing previous cache)..."
+            : `Starting ${scope} folder scan (upserting into cache)...`
+        );
+
+        try {
+          if (scope === "full") {
+            await cacheDb.clearFiles();
+          }
+        } catch (err) {
+          ui.setStatus(`Cache prep error: ${err.message}`);
+        }
+
+        activeCrawler = createCrawler({
+          apiBase,
+          concurrency,
+          delayMs,
+          onProgress(progress) {
+            ui.setProgress(progress);
+            ui.setScanState(progress.state);
+          },
+          async onFilesBatch(batch) {
+            await cacheDb.upsertFiles(batch, { preserveDhash: true });
+          },
+          onRetry({ attempt, maxRetries, delayMs: waitMs, status }) {
+            ui.setStatus(
+              `Rate limit / server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${waitMs}ms...`
+            );
+          },
+          onAuthPause({ message }) {
+            ui.setScanState("paused-auth");
+            ui.showAuthPause(message);
+            ui.setStatus("Paused: waiting for refreshed PikPak session/captcha.");
+          },
+        });
+
+        try {
+          const result = await activeCrawler.scan({
+            scope,
+            rootParentId: resolvedFolderId,
+          });
+
+          await cacheDb.setMeta("lastScan", {
+            scope,
+            rootParentId: result.rootParentId,
+            foldersScanned: result.foldersScanned,
+            filesDiscovered: result.files.length,
+            cancelled: result.cancelled,
+            updatedAt: new Date().toISOString(),
+          });
+
+          ui.hideAuthPause();
+          ui.setScanState(result.cancelled ? "cancelled" : "completed");
+          ui.setStatus(
+            result.cancelled
+              ? `Scan cancelled. Saved ${result.files.length} files discovered so far.`
+              : `Scan complete: ${result.files.length} files across ${result.foldersScanned} folders.`
+          );
+        } catch (err) {
+          ui.setScanState("error");
+          ui.setStatus(`Scan failed: ${err && err.message ? err.message : String(err)}`);
+        } finally {
+          activeCrawler = null;
+          await recomputeFromCache(ui);
+        }
+      },
+      onPause() {
+        if (activeCrawler) {
+          activeCrawler.pause();
+          ui.setScanState("paused");
+          ui.setStatus("Scan paused.");
+        }
+      },
+      onResume() {
+        if (activeCrawler) {
+          ui.hideAuthPause();
+          activeCrawler.resume();
+          ui.setScanState("running");
+          ui.setStatus("Resuming scan...");
+        }
+      },
+      onCancel() {
+        if (activeCrawler) {
+          ui.hideAuthPause();
+          activeCrawler.cancel();
+          ui.setStatus("Cancelling scan...");
+        }
+      },
+      onAuthRetry() {
+        if (activeCrawler) {
+          ui.hideAuthPause();
+          activeCrawler.resume();
+          ui.setScanState("running");
+          ui.setStatus("Re-reading localStorage tokens and retrying scan...");
+        } else if (activeActionController) {
+          ui.hideAuthPause();
+          activeActionController.resume();
+          ui.setStatus("Re-reading localStorage tokens and retrying batch action...");
+        } else if (activePreviewController) {
+          ui.hideAuthPause();
+          activePreviewController.resume();
+          ui.setStatus("Re-reading localStorage tokens and retrying preview...");
+        }
+      },
+      async onExportJson() {
+        try {
+          const [files, meta] = await Promise.all([cacheDb.getAllFiles(), cacheDb.getAllMeta()]);
+          const payload = buildCacheExport({ files, meta });
+          triggerJsonDownload(`pikpak-cache-${new Date().toISOString().slice(0, 10)}.json`, payload);
+          ui.setStatus(`Exported ${files.length} cached files to JSON.`);
+        } catch (err) {
+          ui.setStatus(`Export failed: ${err.message}`);
+        }
+      },
+      async onImportJson(file) {
+        try {
+          const text = await file.text();
+          const parsed = validateAndParseCacheImport(text);
+          if (!parsed.ok) {
+            ui.setStatus(`Import rejected: ${parsed.error}`);
+            return;
+          }
+          const importedCount = await cacheDb.upsertFiles(parsed.data.files, {
+            preserveDhash: true,
+          });
+          if (parsed.data.meta && parsed.data.meta.lastScan) {
+            await cacheDb.setMeta("lastScan", parsed.data.meta.lastScan);
+          }
+          if (parsed.data.meta && Array.isArray(parsed.data.meta.protectedFolders)) {
+            await cacheDb.setProtectedFolders(parsed.data.meta.protectedFolders);
+          }
+          await recomputeFromCache(ui);
+          ui.setStatus(`Imported ${importedCount} files into IndexedDB cache.`);
+        } catch (err) {
+          ui.setStatus(`Import failed: ${err.message}`);
+        }
+      },
+      async onClearCache() {
+        try {
+          await cacheDb.clearAll();
+          selection.clear();
+          await recomputeFromCache(ui);
+          ui.setStatus("IndexedDB cache cleared.");
+        } catch (err) {
+          ui.setStatus(`Clear cache failed: ${err.message}`);
+        }
+      },
+      onFilterChange(next) {
+        const detectionChanged =
+          next.preset !== filterState.preset ||
+          next.dhashThreshold !== filterState.dhashThreshold ||
+          next.visualDurationGuard !== filterState.visualDurationGuard;
+        Object.assign(filterState, next);
+        currentPage = 1;
+        if (detectionChanged) {
+          runDetectionAndPruneSelection();
+        }
+        renderReviewState(ui);
+      },
+      onPageChange(nextPage) {
+        currentPage = Math.max(1, Number(nextPage) || 1);
+        renderReviewState(ui);
+      },
+      onToggleItem(id, checked) {
+        if (checked) {
+          const fileObj = cachedFiles.find((f) => f.id === id);
+          if (fileObj && isPathProtected(fileObj, protectedFolders)) {
+            ui.setStatus(
+              `Blocked: "${fileObj.path}" is inside a Protected Folder. Remove it from Protected Folders first.`
+            );
+            renderReviewState(ui);
+            return;
+          }
+        }
+        selection.setSelected(id, checked);
+        renderReviewState(ui);
+      },
+      onAutoSelect({ rule, preferredFolder, tiers }) {
+        const res = selection.applyKeepOne(detectionResult.groups, {
+          rule,
+          preferredFolder,
+          tiers,
+          protectedFolders,
+          clearBefore: true,
+        });
+        renderReviewState(ui);
+        const protNote =
+          res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
+        ui.setStatus(
+          `Keep-1 (${rule}) selected ${res.itemsSelected} duplicate(s) across ${res.groupsAffected} group(s)${protNote}.`
+        );
+      },
+      onSelectByFolder(folderQuery) {
+        if (!folderQuery) {
+          ui.setStatus("Enter a folder filter path before clicking Select by Folder.");
+          return;
+        }
+        const res = selection.selectByFolder(getVisibleGroups(), folderQuery, {
+          additive: true,
+          protectedFolders,
+        });
+        renderReviewState(ui);
+        const protNote =
+          res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
+        ui.setStatus(`Selected ${res.matched} item(s) matching folder "${folderQuery}"${protNote}.`);
+      },
+      onInvertSelection() {
+        const res = selection.invert(getVisibleGroups(), { protectedFolders });
+        renderReviewState(ui);
+        const protNote =
+          res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
+        ui.setStatus(`Inverted selection (${res.totalSelected} selected${protNote}).`);
+      },
+      onSelectFolderOverlap(folderGroup) {
+        const res = selection.selectFolderOverlap(folderGroup, {
+          target: "B",
+          protectedFolders,
+          allGroups: detectionResult.groups,
+        });
+        renderReviewState(ui);
+        const notes = [];
+        if (res.skippedProtected > 0) notes.push(`${res.skippedProtected} protected skipped`);
+        if (res.skippedLock > 0) notes.push(`${res.skippedLock} skipped by All-Copies Lock`);
+        const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
+        ui.setStatus(
+          `Selected ${res.selected} shared copy(ies) in ${folderGroup.folderB.path}${suffix}.`
+        );
+      },
+      async onAddProtectedFolder(rawPath) {
+        const clean = normalizeProtectedFolderPrefix(rawPath);
+        if (!clean) {
+          ui.setStatus(
+            "Cannot protect root '/' or empty path — enter a specific folder path (e.g. /Favorites)."
+          );
+          return;
+        }
+        const next = normalizeProtectedFolders([...protectedFolders, clean]);
+        try {
+          protectedFolders = await cacheDb.setProtectedFolders(next);
+          runDetectionAndPruneSelection();
+          renderReviewState(ui);
+          ui.setStatus(`Protected folder added: ${clean} (files inside are now locked from auto-selection).`);
+        } catch (err) {
+          ui.setStatus(`Failed to save protected folder: ${err.message}`);
+        }
+      },
+      async onRemoveProtectedFolder(folderPath) {
+        const targetLower = String(folderPath || "").trim().toLowerCase();
+        const next = protectedFolders.filter((p) => p.toLowerCase() !== targetLower);
+        try {
+          protectedFolders = await cacheDb.setProtectedFolders(next);
+          runDetectionAndPruneSelection();
+          renderReviewState(ui);
+          ui.setStatus(`Removed protected folder: ${folderPath}`);
+        } catch (err) {
+          ui.setStatus(`Failed to update protected folders: ${err.message}`);
+        }
+      },
+      onClearSelection() {
+        selection.clear();
+        renderReviewState(ui);
+        ui.setStatus("Selection cleared.");
+      },
+      onRequestQuarantine() {
+        const lock = selection.checkLock(detectionResult.groups);
+        renderReviewState(ui);
+        if (lock.selectedCount === 0 && lock.unknownSelectedIds.length === 0) return;
+
+        const lockReasons = [];
+        if (lock.offendingGroupKeys.length > 0) {
+          lockReasons.push(
+            `All-Copies Deletion Lock triggered: every copy is selected in ${lock.offendingGroupKeys.length} group(s) (${lock.offendingGroupKeys.slice(0, 3).join(", ")}). Uncheck at least 1 copy per highlighted red group.`
+          );
+        }
+        if (lock.unknownSelectedIds.length > 0) {
+          lockReasons.push(
+            `Selection contains ${lock.unknownSelectedIds.length} stale file ID(s) not present in active duplicate groups. Clear selection and retry.`
+          );
+        }
+
+        ui.openConfirmModal({
+          title: "Confirm Quarantine Move",
+          summary: `Move ${lock.selectedCount} file(s) totaling ${formatByteSize(lock.totalBytes)} to folder "${DEFAULT_QUARANTINE_FOLDER_NAME}". An Undo receipt JSON will be saved to IndexedDB and downloaded for moved files.`,
+          proceedLabel: `Quarantine ${lock.selectedCount} File(s)`,
+          proceedClass: "ppd-btn ppd-btn-warn",
+          lockBlocked: !lock.ok,
+          lockMessage: lockReasons.join(" "),
+          onConfirm: () => executeQuarantineMove(ui, lock.selectedItems),
+        });
+      },
+      onRequestTrash() {
+        const lock = selection.checkLock(detectionResult.groups);
+        renderReviewState(ui);
+        if (lock.selectedCount === 0 && lock.unknownSelectedIds.length === 0) return;
+
+        const lockReasons = [];
+        if (lock.offendingGroupKeys.length > 0) {
+          lockReasons.push(
+            `All-Copies Deletion Lock triggered: every copy is selected in ${lock.offendingGroupKeys.length} group(s) (${lock.offendingGroupKeys.slice(0, 3).join(", ")}). Uncheck at least 1 copy per highlighted red group.`
+          );
+        }
+        if (lock.unknownSelectedIds.length > 0) {
+          lockReasons.push(
+            `Selection contains ${lock.unknownSelectedIds.length} stale file ID(s) not present in active duplicate groups. Clear selection and retry.`
+          );
+        }
+
+        ui.openConfirmModal({
+          title: "Confirm Move to Trash",
+          summary: `Move ${lock.selectedCount} file(s) totaling ${formatByteSize(lock.totalBytes)} to PikPak Trash (recoverable from Trash). Permanent deletion is disabled.`,
+          proceedLabel: `Move ${lock.selectedCount} File(s) to Trash`,
+          proceedClass: "ppd-btn ppd-btn-danger",
+          lockBlocked: !lock.ok,
+          lockMessage: lockReasons.join(" "),
+          onConfirm: () => executeBatchTrash(ui, lock.selectedItems),
+        });
+      },
+      onUndoMove() {
+        executeUndoMove(ui);
+      },
+      onDownloadReceipt() {
+        if (!latestReceipt) return;
+        triggerJsonDownload(`${latestReceipt.receiptId}.json`, latestReceipt);
+        ui.setStatus(`Downloaded receipt ${latestReceipt.receiptId}.json.`);
+      },
+      onCancelAction() {
+        if (activeActionController) {
+          ui.hideAuthPause();
+          activeActionController.cancel();
+          ui.setStatus("Cancelling batch action...");
+        }
+      },
+      async onStartHashing() {
+        if (activeHasher) return;
+        if (!cachedFiles || cachedFiles.length === 0) {
+          ui.setStatus("No cached files yet. Run a scan or import cache JSON first.");
+          return;
+        }
+
+        const fileIndexById = new Map(cachedFiles.map((f) => [f.id, f]));
+        activeHasher = createThumbnailHasher({
+          files: cachedFiles,
+          concurrency: 3,
+          async onHashBatch(batch) {
+            await cacheDb.updateFileDHashes(batch);
+            for (const entry of batch) {
+              const existing = fileIndexById.get(entry.id);
+              if (existing) existing.dhash = entry.dhash;
+            }
+            runDetectionAndPruneSelection();
+            renderReviewState(ui);
+          },
+          onProgress(progress) {
+            ui.setHashState(progress.state);
+            ui.setHashProgress(progress);
+          },
+        });
+
+        ui.setHashState("running");
+        ui.setStatus("Hashing video thumbnails via GM_xmlhttpRequest (concurrency 3)...");
+
+        try {
+          const res = await activeHasher.run();
+          ui.setHashState(res.cancelled ? "cancelled" : "completed");
+          ui.setHashProgress({
+            state: res.cancelled ? "cancelled" : "completed",
+            totalEligible: res.totalEligible,
+            processed: res.hashed + res.failed,
+            hashed: res.hashed,
+            cached: res.cached,
+            skipped: res.skipped,
+            failed: res.failed,
+          });
+          ui.setStatus(
+            res.cancelled
+              ? `Thumbnail hashing cancelled: ${res.hashed} newly hashed, ${res.cached} cached, ${res.failed} failed.`
+              : `Thumbnail hashing complete: ${res.hashed} newly hashed, ${res.cached} cached, ${res.skipped} skipped, ${res.failed} failed.`
+          );
+        } catch (err) {
+          ui.setHashState("idle");
+          ui.setStatus(
+            `Thumbnail hashing failed: ${err && err.message ? err.message : String(err)}`
+          );
+        } finally {
+          activeHasher = null;
+          await recomputeFromCache(ui);
+        }
+      },
+      onPauseHashing() {
+        if (activeHasher) {
+          activeHasher.pause();
+          ui.setHashState("paused");
+          ui.setStatus("Thumbnail hashing paused.");
+        }
+      },
+      onResumeHashing() {
+        if (activeHasher) {
+          activeHasher.resume();
+          ui.setHashState("running");
+          ui.setStatus("Resuming thumbnail hashing...");
+        }
+      },
+      onCancelHashing() {
+        if (activeHasher) {
+          activeHasher.cancel();
+          ui.setStatus("Cancelling thumbnail hashing...");
+        }
+      },
+      onRetryPreview(item) {
+        if (item && item.id) {
+          loadPreviewForItem(item);
+        }
+      },
+      onPreviewItem(item) {
+        loadPreviewForItem(item);
+      },
+      onClosePreview() {
+        activePreviewFileId = null;
+        if (activePreviewController) {
+          activePreviewController.cancel();
+          activePreviewController = null;
+        }
+      },
+    });
+
+    async function loadPreviewForItem(item) {
+      if (!item || !item.id) return;
+      if (activePreviewController) {
+        activePreviewController.cancel();
+        activePreviewController = null;
+      }
+      activePreviewFileId = item.id;
+      ui.openPreviewModal(item);
+
+      const ctrl = createActionController();
+      activePreviewController = ctrl;
+
+      try {
+        const detail = await fetchFileDetail({
+          apiBase,
+          fileId: item.id,
+          controller: ctrl,
+          onAuthPause({ message }) {
+            ui.showAuthPause(message);
+            ui.setStatus("Preview paused: waiting for refreshed PikPak session/captcha.");
+          },
+        });
+        if (activePreviewFileId !== item.id) return;
+
+        const mergedItem = {
+          ...item,
+          duration: detail.file.duration ?? item.duration,
+          width: detail.file.width ?? item.width,
+          height: detail.file.height ?? item.height,
+          thumbnail_link: detail.thumbnailUrl || item.thumbnail_link,
+        };
+        ui.hideAuthPause();
+        ui.setPreviewDetail({
+          item: mergedItem,
+          streamUrl: detail.streamUrl,
+          thumbnailUrl: detail.thumbnailUrl || item.thumbnail_link,
+        });
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (activePreviewFileId !== item.id) return;
+        ui.setPreviewDetail({
+          item,
+          thumbnailUrl: item.thumbnail_link,
+          error: err && err.message ? err.message : String(err),
+        });
+      } finally {
+        if (activePreviewController === ctrl) {
+          activePreviewController = null;
+        }
+      }
+    }
+
+    ui.mount(document.body);
+    recomputeFromCache(ui);
+    return { ui, cacheDb, selection };
+  }
+
+  initApp();
+})();

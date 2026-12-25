@@ -1,0 +1,975 @@
+import {
+  resolveApiBase,
+  detectCurrentFolderId,
+  createCrawler,
+  createActionController,
+  findOrCreateQuarantineFolder,
+  batchMoveFiles,
+  batchTrashFiles,
+  undoMoveReceipt,
+  fetchFileDetail,
+  DEFAULT_QUARANTINE_FOLDER_NAME,
+} from "./api.js";
+import {
+  createCacheDb,
+  buildCacheExport,
+  validateAndParseCacheImport,
+  buildMoveReceipt,
+  filterReceiptToMovedIds,
+} from "./cache-db.js";
+import { createThumbnailHasher } from "./dedupe-dhash.js";
+import {
+  normalizeProtectedFolderPrefix,
+  normalizeProtectedFolders,
+  isPathProtected,
+} from "./dedupe-folders.js";
+import {
+  detectDuplicateGroups,
+  sortDuplicateItems,
+  filterDuplicateGroups,
+  filterFolderGroups,
+  sliceGroupWindow,
+  DEFAULT_GROUP_PAGE_SIZE,
+  formatByteSize,
+} from "./dedupe-engine.js";
+import { createSelectionManager } from "./selection.js";
+import { createShadowUI } from "./ui-shadow.js";
+
+function triggerJsonDownload(filename, dataObj) {
+  const blob = new Blob([JSON.stringify(dataObj, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function initApp() {
+  if (typeof window === "undefined" || typeof document === "undefined") return null;
+
+  const apiBase = resolveApiBase(window.location.hostname);
+  if (!apiBase) return null;
+
+  if (document.getElementById("ppd-v2-host")) return null;
+
+  const cacheDb = createCacheDb();
+  const selection = createSelectionManager();
+  let activeCrawler = null;
+  let activeActionController = null;
+  let activeHasher = null;
+  let activePreviewController = null;
+  let activePreviewFileId = null;
+  let cachedFiles = [];
+  let quarantineFolderId = "";
+  let protectedFolders = [];
+  let currentPage = 1;
+  let detectionResult = detectDuplicateGroups([], { preset: "balanced" });
+  let latestReceipt = null;
+  let offendingGroupKeys = [];
+
+  const filterState = {
+    tier: "all",
+    preset: "balanced",
+    dhashThreshold: null,
+    visualDurationGuard: true,
+    keyword: "",
+    minSizeMb: 0,
+    folderQuery: "",
+    sortBy: "size",
+  };
+
+  function runDetectionAndPruneSelection() {
+    detectionResult = detectDuplicateGroups(cachedFiles, {
+      preset: filterState.preset,
+      dhashThreshold: filterState.dhashThreshold,
+      visualDurationGuard: filterState.visualDurationGuard,
+      quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+      excludeParentIds: quarantineFolderId ? [quarantineFolderId] : [],
+      protectedFolders,
+    });
+    const groupIdSet = new Set();
+    for (const group of detectionResult.groups) {
+      for (const item of group.items) {
+        groupIdSet.add(item.id);
+      }
+    }
+    selection.pruneToValidIds(groupIdSet);
+    selection.deselectProtected(cachedFiles, protectedFolders);
+  }
+
+  function getVisibleGroups() {
+    return filterDuplicateGroups(detectionResult.groups, {
+      tier: filterState.tier === "folders" ? "all" : filterState.tier,
+      keyword: filterState.keyword,
+      minSizeBytes: Math.round((Number(filterState.minSizeMb) || 0) * 1024 * 1024),
+      folderQuery: filterState.folderQuery,
+    });
+  }
+
+  function getVisibleFolderGroups() {
+    return filterFolderGroups(detectionResult.folderGroups || [], {
+      keyword: filterState.keyword,
+      minSizeBytes: Math.round((Number(filterState.minSizeMb) || 0) * 1024 * 1024),
+      folderQuery: filterState.folderQuery,
+    });
+  }
+
+  function renderReviewState(ui) {
+    const lockCheck = selection.checkLock(detectionResult.groups);
+    offendingGroupKeys = lockCheck.offendingGroupKeys;
+
+    const visibleGroups = getVisibleGroups();
+    const visibleFolderGroups = getVisibleFolderGroups();
+    const activeList = filterState.tier === "folders" ? visibleFolderGroups : visibleGroups;
+    const clampedWindow = sliceGroupWindow(activeList, {
+      page: currentPage,
+      pageSize: DEFAULT_GROUP_PAGE_SIZE,
+    });
+    currentPage = clampedWindow.page;
+
+    ui.setTierCounts({
+      all: detectionResult.stats.totalGroups,
+      exact: detectionResult.stats.exactGroups,
+      visual: detectionResult.stats.visualGroups,
+      duration: detectionResult.stats.durationGroups,
+      name: detectionResult.stats.nameGroups,
+      folders: detectionResult.stats.folderGroups || 0,
+    });
+    ui.setRecoverableSummary(detectionResult.stats.recoverableBytes || 0);
+    ui.setProtectedFolders(protectedFolders);
+    ui.setSelectionSummary({
+      selectedCount: lockCheck.selectedCount,
+      totalBytes: lockCheck.totalBytes,
+      actionRunning: Boolean(activeActionController),
+    });
+    ui.setLatestReceipt(latestReceipt, { actionRunning: Boolean(activeActionController) });
+    ui.renderGroups({
+      groups: visibleGroups,
+      folderGroups: visibleFolderGroups,
+      tier: filterState.tier,
+      page: currentPage,
+      pageSize: DEFAULT_GROUP_PAGE_SIZE,
+      totalCachedFiles: cachedFiles.length,
+      totalAllGroups: detectionResult.stats.totalGroups,
+      protectedFolders,
+      selectedSet: selection.selectedIds,
+      offendingGroupKeys,
+      sortItemsFn: (items) => sortDuplicateItems(items, filterState.sortBy),
+    });
+  }
+
+  async function recomputeFromCache(ui) {
+    try {
+      const [files, lastScan, receipt, storedQuarantineId, storedProtected] = await Promise.all([
+        cacheDb.getAllFiles(),
+        cacheDb.getMeta("lastScan"),
+        cacheDb.getLatestReceipt(),
+        cacheDb.getMeta("quarantineFolderId"),
+        cacheDb.getProtectedFolders(),
+      ]);
+      cachedFiles = files;
+      latestReceipt = receipt;
+      quarantineFolderId = typeof storedQuarantineId === "string" ? storedQuarantineId : "";
+      protectedFolders = normalizeProtectedFolders(storedProtected);
+      ui.setCacheCount(files.length, lastScan);
+
+      runDetectionAndPruneSelection();
+      renderReviewState(ui);
+    } catch (err) {
+      ui.setStatus(`Cache read warning: ${err.message}`);
+    }
+  }
+
+  async function executeQuarantineMove(ui, selectedItems) {
+    activeActionController = createActionController();
+    ui.setActionRunning(true);
+    ui.hideAuthPause();
+    ui.setStatus(`Finding or creating quarantine folder '${DEFAULT_QUARANTINE_FOLDER_NAME}'...`);
+
+    const commonCallbacks = {
+      apiBase,
+      controller: activeActionController,
+      onRetry({ attempt, maxRetries, delayMs, status }) {
+        ui.setStatus(
+          `Batch move rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+        );
+      },
+      onAuthPause({ message }) {
+        ui.showAuthPause(message);
+        ui.setStatus("Batch move paused: waiting for refreshed PikPak session/captcha.");
+      },
+    };
+
+    let plannedReceipt = null;
+    let movedIds = [];
+    let quarantineFolder = null;
+
+    try {
+      quarantineFolder = await findOrCreateQuarantineFolder({
+        ...commonCallbacks,
+        name: DEFAULT_QUARANTINE_FOLDER_NAME,
+      });
+      quarantineFolderId = quarantineFolder.id;
+      await cacheDb.setMeta("quarantineFolderId", quarantineFolder.id);
+
+      plannedReceipt = buildMoveReceipt({
+        targetFolderId: quarantineFolder.id,
+        items: selectedItems,
+        status: "in_progress",
+      });
+
+      // Persist initial receipt before moving, then update progressively after each chunk
+      await cacheDb.saveReceipt(plannedReceipt);
+
+      ui.setStatus(`Moving ${selectedItems.length} files to ${quarantineFolder.name}...`);
+      const moveRes = await batchMoveFiles({
+        ...commonCallbacks,
+        ids: selectedItems.map((i) => i.id),
+        targetParentId: quarantineFolder.id,
+        async onChunkSuccess(_chunk, confirmedMovedIds) {
+          await cacheDb.saveReceipt(
+            filterReceiptToMovedIds(plannedReceipt, confirmedMovedIds, { status: "in_progress" })
+          );
+        },
+        onProgress({ processed, total, chunkIndex, chunkCount }) {
+          ui.setStatus(
+            `Quarantining: ${processed}/${total} files moved (chunk ${chunkIndex}/${chunkCount})...`
+          );
+        },
+      });
+
+      movedIds = moveRes.movedIds;
+
+      // Finalize receipt to actually moved IDs and download JSON once final set is known
+      if (movedIds.length === 0) {
+        await cacheDb.deleteReceipt(plannedReceipt.receiptId);
+      } else {
+        const finalReceipt = filterReceiptToMovedIds(plannedReceipt, movedIds, {
+          status: moveRes.cancelled ? "partial_cancelled" : "completed",
+        });
+        await cacheDb.saveReceipt(finalReceipt);
+        triggerJsonDownload(`${finalReceipt.receiptId}.json`, finalReceipt);
+      }
+
+      if (movedIds.length > 0) {
+        const movedSet = new Set(movedIds);
+        const locationUpdates = selectedItems
+          .filter((item) => movedSet.has(item.id))
+          .map((item) => ({
+            id: item.id,
+            parent_id: quarantineFolder.id,
+            path: `/${quarantineFolder.name}/${item.name}`,
+          }));
+        await cacheDb.updateFilesLocation(locationUpdates);
+        for (const id of movedIds) selection.setSelected(id, false);
+      }
+
+      ui.hideAuthPause();
+      ui.setStatus(
+        moveRes.cancelled
+          ? `Quarantine cancelled after moving ${movedIds.length}/${selectedItems.length} files. Undo receipt updated to moved files only.`
+          : `Quarantined ${movedIds.length} files to ${quarantineFolder.name}. 1-Click Undo is ready.`
+      );
+    } catch (err) {
+      movedIds = Array.isArray(err.movedIds) ? err.movedIds : movedIds;
+      const isNetworkMidFlight = (!err || !err.status || err.status === 0) && err?.name !== "AbortError";
+      const uncertainIds =
+        isNetworkMidFlight && Array.isArray(err.failedChunkIds) ? err.failedChunkIds : [];
+
+      if (plannedReceipt) {
+        if (movedIds.length === 0 && uncertainIds.length === 0) {
+          await cacheDb.deleteReceipt(plannedReceipt.receiptId);
+        } else {
+          const finalReceipt = filterReceiptToMovedIds(plannedReceipt, movedIds, {
+            status: "partial_error",
+            uncertainIds,
+          });
+          await cacheDb.saveReceipt(finalReceipt);
+          triggerJsonDownload(`${finalReceipt.receiptId}.json`, finalReceipt);
+        }
+      }
+      if (movedIds.length > 0 && quarantineFolder) {
+        const movedSet = new Set(movedIds);
+        await cacheDb.updateFilesLocation(
+          selectedItems
+            .filter((item) => movedSet.has(item.id))
+            .map((item) => ({
+              id: item.id,
+              parent_id: quarantineFolder.id,
+              path: `/${quarantineFolder.name}/${item.name}`,
+            }))
+        );
+        for (const id of movedIds) selection.setSelected(id, false);
+      }
+      ui.setStatus(
+        `Quarantine failed after ${movedIds.length} files: ${err && err.message ? err.message : String(err)}`
+      );
+    } finally {
+      activeActionController = null;
+      ui.setActionRunning(false);
+      await recomputeFromCache(ui);
+    }
+  }
+
+  async function executeBatchTrash(ui, selectedItems) {
+    activeActionController = createActionController();
+    ui.setActionRunning(true);
+    ui.hideAuthPause();
+    ui.setStatus(`Moving ${selectedItems.length} files to PikPak Trash...`);
+
+    let trashedIds = [];
+    try {
+      const res = await batchTrashFiles({
+        apiBase,
+        ids: selectedItems.map((i) => i.id),
+        controller: activeActionController,
+        onRetry({ attempt, maxRetries, delayMs, status }) {
+          ui.setStatus(
+            `Batch trash rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+          );
+        },
+        onAuthPause({ message }) {
+          ui.showAuthPause(message);
+          ui.setStatus("Batch trash paused: waiting for refreshed PikPak session/captcha.");
+        },
+        onProgress({ processed, total, chunkIndex, chunkCount }) {
+          ui.setStatus(
+            `Moving to Trash: ${processed}/${total} files (chunk ${chunkIndex}/${chunkCount})...`
+          );
+        },
+      });
+      trashedIds = res.trashedIds;
+      if (trashedIds.length > 0) {
+        await cacheDb.removeFilesByIds(trashedIds);
+        for (const id of trashedIds) selection.setSelected(id, false);
+      }
+      ui.hideAuthPause();
+      ui.setStatus(
+        res.cancelled
+          ? `Move to Trash cancelled after ${trashedIds.length}/${selectedItems.length} files.`
+          : `Moved ${trashedIds.length} files to PikPak Trash.`
+      );
+    } catch (err) {
+      trashedIds = Array.isArray(err.trashedIds) ? err.trashedIds : trashedIds;
+      if (trashedIds.length > 0) {
+        await cacheDb.removeFilesByIds(trashedIds);
+        for (const id of trashedIds) selection.setSelected(id, false);
+      }
+      ui.setStatus(
+        `Move to Trash failed after ${trashedIds.length} files: ${err && err.message ? err.message : String(err)}`
+      );
+    } finally {
+      activeActionController = null;
+      ui.setActionRunning(false);
+      await recomputeFromCache(ui);
+    }
+  }
+
+  async function executeUndoMove(ui) {
+    if (!latestReceipt || !Array.isArray(latestReceipt.items) || latestReceipt.items.length === 0) {
+      ui.setStatus("No move receipt available to undo.");
+      return;
+    }
+
+    const receiptToUndo = latestReceipt;
+    activeActionController = createActionController();
+    ui.setActionRunning(true);
+    ui.hideAuthPause();
+    ui.setStatus(`Undoing ${receiptToUndo.receiptId} (${receiptToUndo.items.length} files)...`);
+
+    let restoredIds = [];
+    try {
+      const res = await undoMoveReceipt({
+        apiBase,
+        receipt: receiptToUndo,
+        controller: activeActionController,
+        onRetry({ attempt, maxRetries, delayMs, status }) {
+          ui.setStatus(
+            `Undo move rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+          );
+        },
+        onAuthPause({ message }) {
+          ui.showAuthPause(message);
+          ui.setStatus("Undo move paused: waiting for refreshed PikPak session/captcha.");
+        },
+        onProgress({ processed, total, groupIndex, groupCount }) {
+          ui.setStatus(
+            `Restoring files: ${processed}/${total} (folder ${groupIndex}/${groupCount})...`
+          );
+        },
+      });
+      restoredIds = res.restoredIds;
+
+      const restoredSet = new Set(restoredIds);
+      const updates = receiptToUndo.items
+        .filter((it) => restoredSet.has(it.id))
+        .map((it) => ({
+          id: it.id,
+          parent_id: it.original_parent_id || "",
+          path: it.original_path || `/${it.name}`,
+        }));
+      if (updates.length > 0) {
+        await cacheDb.updateFilesLocation(updates);
+      }
+
+      if (res.failedIds.length === 0) {
+        await cacheDb.deleteReceipt(receiptToUndo.receiptId);
+      } else {
+        await cacheDb.saveReceipt(
+          filterReceiptToMovedIds(receiptToUndo, res.failedIds, { status: "partial_undo" })
+        );
+      }
+
+      ui.hideAuthPause();
+      if (res.cancelled) {
+        ui.setStatus(
+          `Undo cancelled after restoring ${restoredIds.length}/${receiptToUndo.items.length} files.`
+        );
+      } else if (Array.isArray(res.failedGroups) && res.failedGroups.length > 0) {
+        ui.setStatus(
+          `Undo restored ${restoredIds.length} files; ${res.failedIds.length} file(s) stayed in quarantine because ${res.failedGroups.length} original folder(s) were deleted (HTTP 404).`
+        );
+      } else {
+        ui.setStatus(
+          `Undo complete: restored ${restoredIds.length} files to their original folders.`
+        );
+      }
+    } catch (err) {
+      restoredIds = Array.isArray(err.restoredIds) ? err.restoredIds : restoredIds;
+      const restoredSet = new Set(restoredIds);
+      if (restoredIds.length > 0) {
+        await cacheDb.updateFilesLocation(
+          receiptToUndo.items
+            .filter((it) => restoredSet.has(it.id))
+            .map((it) => ({
+              id: it.id,
+              parent_id: it.original_parent_id || "",
+              path: it.original_path || `/${it.name}`,
+            }))
+        );
+        const remainingIds = receiptToUndo.items
+          .map((it) => it.id)
+          .filter((id) => !restoredSet.has(id));
+        if (remainingIds.length === 0) {
+          await cacheDb.deleteReceipt(receiptToUndo.receiptId);
+        } else {
+          await cacheDb.saveReceipt(
+            filterReceiptToMovedIds(receiptToUndo, remainingIds, { status: "partial_undo" })
+          );
+        }
+      }
+      ui.setStatus(
+        `Undo failed after restoring ${restoredIds.length} files: ${err && err.message ? err.message : String(err)}`
+      );
+    } finally {
+      activeActionController = null;
+      ui.setActionRunning(false);
+      await recomputeFromCache(ui);
+    }
+  }
+
+  const ui = createShadowUI({
+    doc: document,
+    appOrigin: window.location.origin,
+    initialFolderId: detectCurrentFolderId(window.location),
+    async onStartScan({ scope, folderId, concurrency, delayMs }) {
+      const resolvedFolderId =
+        scope === "full"
+          ? ""
+          : folderId || (scope === "current" ? detectCurrentFolderId(window.location) : "");
+
+      if (scope === "selected" && !resolvedFolderId) {
+        ui.setStatus("Enter a Folder ID for Selected Folder scan.");
+        return;
+      }
+
+      ui.hideAuthPause();
+      ui.setProgress({ foldersScanned: 0, foldersQueued: 1, filesFound: 0 });
+      ui.setScanState("running");
+      ui.setStatus(
+        scope === "full"
+          ? "Starting Full Drive scan (clearing previous cache)..."
+          : `Starting ${scope} folder scan (upserting into cache)...`
+      );
+
+      try {
+        if (scope === "full") {
+          await cacheDb.clearFiles();
+        }
+      } catch (err) {
+        ui.setStatus(`Cache prep error: ${err.message}`);
+      }
+
+      activeCrawler = createCrawler({
+        apiBase,
+        concurrency,
+        delayMs,
+        onProgress(progress) {
+          ui.setProgress(progress);
+          ui.setScanState(progress.state);
+        },
+        async onFilesBatch(batch) {
+          await cacheDb.upsertFiles(batch, { preserveDhash: true });
+        },
+        onRetry({ attempt, maxRetries, delayMs: waitMs, status }) {
+          ui.setStatus(
+            `Rate limit / server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${waitMs}ms...`
+          );
+        },
+        onAuthPause({ message }) {
+          ui.setScanState("paused-auth");
+          ui.showAuthPause(message);
+          ui.setStatus("Paused: waiting for refreshed PikPak session/captcha.");
+        },
+      });
+
+      try {
+        const result = await activeCrawler.scan({
+          scope,
+          rootParentId: resolvedFolderId,
+        });
+
+        await cacheDb.setMeta("lastScan", {
+          scope,
+          rootParentId: result.rootParentId,
+          foldersScanned: result.foldersScanned,
+          filesDiscovered: result.files.length,
+          cancelled: result.cancelled,
+          updatedAt: new Date().toISOString(),
+        });
+
+        ui.hideAuthPause();
+        ui.setScanState(result.cancelled ? "cancelled" : "completed");
+        ui.setStatus(
+          result.cancelled
+            ? `Scan cancelled. Saved ${result.files.length} files discovered so far.`
+            : `Scan complete: ${result.files.length} files across ${result.foldersScanned} folders.`
+        );
+      } catch (err) {
+        ui.setScanState("error");
+        ui.setStatus(`Scan failed: ${err && err.message ? err.message : String(err)}`);
+      } finally {
+        activeCrawler = null;
+        await recomputeFromCache(ui);
+      }
+    },
+    onPause() {
+      if (activeCrawler) {
+        activeCrawler.pause();
+        ui.setScanState("paused");
+        ui.setStatus("Scan paused.");
+      }
+    },
+    onResume() {
+      if (activeCrawler) {
+        ui.hideAuthPause();
+        activeCrawler.resume();
+        ui.setScanState("running");
+        ui.setStatus("Resuming scan...");
+      }
+    },
+    onCancel() {
+      if (activeCrawler) {
+        ui.hideAuthPause();
+        activeCrawler.cancel();
+        ui.setStatus("Cancelling scan...");
+      }
+    },
+    onAuthRetry() {
+      if (activeCrawler) {
+        ui.hideAuthPause();
+        activeCrawler.resume();
+        ui.setScanState("running");
+        ui.setStatus("Re-reading localStorage tokens and retrying scan...");
+      } else if (activeActionController) {
+        ui.hideAuthPause();
+        activeActionController.resume();
+        ui.setStatus("Re-reading localStorage tokens and retrying batch action...");
+      } else if (activePreviewController) {
+        ui.hideAuthPause();
+        activePreviewController.resume();
+        ui.setStatus("Re-reading localStorage tokens and retrying preview...");
+      }
+    },
+    async onExportJson() {
+      try {
+        const [files, meta] = await Promise.all([cacheDb.getAllFiles(), cacheDb.getAllMeta()]);
+        const payload = buildCacheExport({ files, meta });
+        triggerJsonDownload(`pikpak-cache-${new Date().toISOString().slice(0, 10)}.json`, payload);
+        ui.setStatus(`Exported ${files.length} cached files to JSON.`);
+      } catch (err) {
+        ui.setStatus(`Export failed: ${err.message}`);
+      }
+    },
+    async onImportJson(file) {
+      try {
+        const text = await file.text();
+        const parsed = validateAndParseCacheImport(text);
+        if (!parsed.ok) {
+          ui.setStatus(`Import rejected: ${parsed.error}`);
+          return;
+        }
+        const importedCount = await cacheDb.upsertFiles(parsed.data.files, {
+          preserveDhash: true,
+        });
+        if (parsed.data.meta && parsed.data.meta.lastScan) {
+          await cacheDb.setMeta("lastScan", parsed.data.meta.lastScan);
+        }
+        if (parsed.data.meta && Array.isArray(parsed.data.meta.protectedFolders)) {
+          await cacheDb.setProtectedFolders(parsed.data.meta.protectedFolders);
+        }
+        await recomputeFromCache(ui);
+        ui.setStatus(`Imported ${importedCount} files into IndexedDB cache.`);
+      } catch (err) {
+        ui.setStatus(`Import failed: ${err.message}`);
+      }
+    },
+    async onClearCache() {
+      try {
+        await cacheDb.clearAll();
+        selection.clear();
+        await recomputeFromCache(ui);
+        ui.setStatus("IndexedDB cache cleared.");
+      } catch (err) {
+        ui.setStatus(`Clear cache failed: ${err.message}`);
+      }
+    },
+    onFilterChange(next) {
+      const detectionChanged =
+        next.preset !== filterState.preset ||
+        next.dhashThreshold !== filterState.dhashThreshold ||
+        next.visualDurationGuard !== filterState.visualDurationGuard;
+      Object.assign(filterState, next);
+      currentPage = 1;
+      if (detectionChanged) {
+        runDetectionAndPruneSelection();
+      }
+      renderReviewState(ui);
+    },
+    onPageChange(nextPage) {
+      currentPage = Math.max(1, Number(nextPage) || 1);
+      renderReviewState(ui);
+    },
+    onToggleItem(id, checked) {
+      if (checked) {
+        const fileObj = cachedFiles.find((f) => f.id === id);
+        if (fileObj && isPathProtected(fileObj, protectedFolders)) {
+          ui.setStatus(
+            `Blocked: "${fileObj.path}" is inside a Protected Folder. Remove it from Protected Folders first.`
+          );
+          renderReviewState(ui);
+          return;
+        }
+      }
+      selection.setSelected(id, checked);
+      renderReviewState(ui);
+    },
+    onAutoSelect({ rule, preferredFolder, tiers }) {
+      const res = selection.applyKeepOne(detectionResult.groups, {
+        rule,
+        preferredFolder,
+        tiers,
+        protectedFolders,
+        clearBefore: true,
+      });
+      renderReviewState(ui);
+      const protNote =
+        res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
+      ui.setStatus(
+        `Keep-1 (${rule}) selected ${res.itemsSelected} duplicate(s) across ${res.groupsAffected} group(s)${protNote}.`
+      );
+    },
+    onSelectByFolder(folderQuery) {
+      if (!folderQuery) {
+        ui.setStatus("Enter a folder filter path before clicking Select by Folder.");
+        return;
+      }
+      const res = selection.selectByFolder(getVisibleGroups(), folderQuery, {
+        additive: true,
+        protectedFolders,
+      });
+      renderReviewState(ui);
+      const protNote =
+        res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
+      ui.setStatus(`Selected ${res.matched} item(s) matching folder "${folderQuery}"${protNote}.`);
+    },
+    onInvertSelection() {
+      const res = selection.invert(getVisibleGroups(), { protectedFolders });
+      renderReviewState(ui);
+      const protNote =
+        res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
+      ui.setStatus(`Inverted selection (${res.totalSelected} selected${protNote}).`);
+    },
+    onSelectFolderOverlap(folderGroup) {
+      const res = selection.selectFolderOverlap(folderGroup, {
+        target: "B",
+        protectedFolders,
+        allGroups: detectionResult.groups,
+      });
+      renderReviewState(ui);
+      const notes = [];
+      if (res.skippedProtected > 0) notes.push(`${res.skippedProtected} protected skipped`);
+      if (res.skippedLock > 0) notes.push(`${res.skippedLock} skipped by All-Copies Lock`);
+      const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
+      ui.setStatus(
+        `Selected ${res.selected} shared copy(ies) in ${folderGroup.folderB.path}${suffix}.`
+      );
+    },
+    async onAddProtectedFolder(rawPath) {
+      const clean = normalizeProtectedFolderPrefix(rawPath);
+      if (!clean) {
+        ui.setStatus(
+          "Cannot protect root '/' or empty path — enter a specific folder path (e.g. /Favorites)."
+        );
+        return;
+      }
+      const next = normalizeProtectedFolders([...protectedFolders, clean]);
+      try {
+        protectedFolders = await cacheDb.setProtectedFolders(next);
+        runDetectionAndPruneSelection();
+        renderReviewState(ui);
+        ui.setStatus(`Protected folder added: ${clean} (files inside are now locked from auto-selection).`);
+      } catch (err) {
+        ui.setStatus(`Failed to save protected folder: ${err.message}`);
+      }
+    },
+    async onRemoveProtectedFolder(folderPath) {
+      const targetLower = String(folderPath || "").trim().toLowerCase();
+      const next = protectedFolders.filter((p) => p.toLowerCase() !== targetLower);
+      try {
+        protectedFolders = await cacheDb.setProtectedFolders(next);
+        runDetectionAndPruneSelection();
+        renderReviewState(ui);
+        ui.setStatus(`Removed protected folder: ${folderPath}`);
+      } catch (err) {
+        ui.setStatus(`Failed to update protected folders: ${err.message}`);
+      }
+    },
+    onClearSelection() {
+      selection.clear();
+      renderReviewState(ui);
+      ui.setStatus("Selection cleared.");
+    },
+    onRequestQuarantine() {
+      const lock = selection.checkLock(detectionResult.groups);
+      renderReviewState(ui);
+      if (lock.selectedCount === 0 && lock.unknownSelectedIds.length === 0) return;
+
+      const lockReasons = [];
+      if (lock.offendingGroupKeys.length > 0) {
+        lockReasons.push(
+          `All-Copies Deletion Lock triggered: every copy is selected in ${lock.offendingGroupKeys.length} group(s) (${lock.offendingGroupKeys.slice(0, 3).join(", ")}). Uncheck at least 1 copy per highlighted red group.`
+        );
+      }
+      if (lock.unknownSelectedIds.length > 0) {
+        lockReasons.push(
+          `Selection contains ${lock.unknownSelectedIds.length} stale file ID(s) not present in active duplicate groups. Clear selection and retry.`
+        );
+      }
+
+      ui.openConfirmModal({
+        title: "Confirm Quarantine Move",
+        summary: `Move ${lock.selectedCount} file(s) totaling ${formatByteSize(lock.totalBytes)} to folder "${DEFAULT_QUARANTINE_FOLDER_NAME}". An Undo receipt JSON will be saved to IndexedDB and downloaded for moved files.`,
+        proceedLabel: `Quarantine ${lock.selectedCount} File(s)`,
+        proceedClass: "ppd-btn ppd-btn-warn",
+        lockBlocked: !lock.ok,
+        lockMessage: lockReasons.join(" "),
+        onConfirm: () => executeQuarantineMove(ui, lock.selectedItems),
+      });
+    },
+    onRequestTrash() {
+      const lock = selection.checkLock(detectionResult.groups);
+      renderReviewState(ui);
+      if (lock.selectedCount === 0 && lock.unknownSelectedIds.length === 0) return;
+
+      const lockReasons = [];
+      if (lock.offendingGroupKeys.length > 0) {
+        lockReasons.push(
+          `All-Copies Deletion Lock triggered: every copy is selected in ${lock.offendingGroupKeys.length} group(s) (${lock.offendingGroupKeys.slice(0, 3).join(", ")}). Uncheck at least 1 copy per highlighted red group.`
+        );
+      }
+      if (lock.unknownSelectedIds.length > 0) {
+        lockReasons.push(
+          `Selection contains ${lock.unknownSelectedIds.length} stale file ID(s) not present in active duplicate groups. Clear selection and retry.`
+        );
+      }
+
+      ui.openConfirmModal({
+        title: "Confirm Move to Trash",
+        summary: `Move ${lock.selectedCount} file(s) totaling ${formatByteSize(lock.totalBytes)} to PikPak Trash (recoverable from Trash). Permanent deletion is disabled.`,
+        proceedLabel: `Move ${lock.selectedCount} File(s) to Trash`,
+        proceedClass: "ppd-btn ppd-btn-danger",
+        lockBlocked: !lock.ok,
+        lockMessage: lockReasons.join(" "),
+        onConfirm: () => executeBatchTrash(ui, lock.selectedItems),
+      });
+    },
+    onUndoMove() {
+      executeUndoMove(ui);
+    },
+    onDownloadReceipt() {
+      if (!latestReceipt) return;
+      triggerJsonDownload(`${latestReceipt.receiptId}.json`, latestReceipt);
+      ui.setStatus(`Downloaded receipt ${latestReceipt.receiptId}.json.`);
+    },
+    onCancelAction() {
+      if (activeActionController) {
+        ui.hideAuthPause();
+        activeActionController.cancel();
+        ui.setStatus("Cancelling batch action...");
+      }
+    },
+    async onStartHashing() {
+      if (activeHasher) return;
+      if (!cachedFiles || cachedFiles.length === 0) {
+        ui.setStatus("No cached files yet. Run a scan or import cache JSON first.");
+        return;
+      }
+
+      const fileIndexById = new Map(cachedFiles.map((f) => [f.id, f]));
+      activeHasher = createThumbnailHasher({
+        files: cachedFiles,
+        concurrency: 3,
+        async onHashBatch(batch) {
+          await cacheDb.updateFileDHashes(batch);
+          for (const entry of batch) {
+            const existing = fileIndexById.get(entry.id);
+            if (existing) existing.dhash = entry.dhash;
+          }
+          runDetectionAndPruneSelection();
+          renderReviewState(ui);
+        },
+        onProgress(progress) {
+          ui.setHashState(progress.state);
+          ui.setHashProgress(progress);
+        },
+      });
+
+      ui.setHashState("running");
+      ui.setStatus("Hashing video thumbnails via GM_xmlhttpRequest (concurrency 3)...");
+
+      try {
+        const res = await activeHasher.run();
+        ui.setHashState(res.cancelled ? "cancelled" : "completed");
+        ui.setHashProgress({
+          state: res.cancelled ? "cancelled" : "completed",
+          totalEligible: res.totalEligible,
+          processed: res.hashed + res.failed,
+          hashed: res.hashed,
+          cached: res.cached,
+          skipped: res.skipped,
+          failed: res.failed,
+        });
+        ui.setStatus(
+          res.cancelled
+            ? `Thumbnail hashing cancelled: ${res.hashed} newly hashed, ${res.cached} cached, ${res.failed} failed.`
+            : `Thumbnail hashing complete: ${res.hashed} newly hashed, ${res.cached} cached, ${res.skipped} skipped, ${res.failed} failed.`
+        );
+      } catch (err) {
+        ui.setHashState("idle");
+        ui.setStatus(
+          `Thumbnail hashing failed: ${err && err.message ? err.message : String(err)}`
+        );
+      } finally {
+        activeHasher = null;
+        await recomputeFromCache(ui);
+      }
+    },
+    onPauseHashing() {
+      if (activeHasher) {
+        activeHasher.pause();
+        ui.setHashState("paused");
+        ui.setStatus("Thumbnail hashing paused.");
+      }
+    },
+    onResumeHashing() {
+      if (activeHasher) {
+        activeHasher.resume();
+        ui.setHashState("running");
+        ui.setStatus("Resuming thumbnail hashing...");
+      }
+    },
+    onCancelHashing() {
+      if (activeHasher) {
+        activeHasher.cancel();
+        ui.setStatus("Cancelling thumbnail hashing...");
+      }
+    },
+    onRetryPreview(item) {
+      if (item && item.id) {
+        loadPreviewForItem(item);
+      }
+    },
+    onPreviewItem(item) {
+      loadPreviewForItem(item);
+    },
+    onClosePreview() {
+      activePreviewFileId = null;
+      if (activePreviewController) {
+        activePreviewController.cancel();
+        activePreviewController = null;
+      }
+    },
+  });
+
+  async function loadPreviewForItem(item) {
+    if (!item || !item.id) return;
+    if (activePreviewController) {
+      activePreviewController.cancel();
+      activePreviewController = null;
+    }
+    activePreviewFileId = item.id;
+    ui.openPreviewModal(item);
+
+    const ctrl = createActionController();
+    activePreviewController = ctrl;
+
+    try {
+      const detail = await fetchFileDetail({
+        apiBase,
+        fileId: item.id,
+        controller: ctrl,
+        onAuthPause({ message }) {
+          ui.showAuthPause(message);
+          ui.setStatus("Preview paused: waiting for refreshed PikPak session/captcha.");
+        },
+      });
+      if (activePreviewFileId !== item.id) return;
+
+      const mergedItem = {
+        ...item,
+        duration: detail.file.duration ?? item.duration,
+        width: detail.file.width ?? item.width,
+        height: detail.file.height ?? item.height,
+        thumbnail_link: detail.thumbnailUrl || item.thumbnail_link,
+      };
+      ui.hideAuthPause();
+      ui.setPreviewDetail({
+        item: mergedItem,
+        streamUrl: detail.streamUrl,
+        thumbnailUrl: detail.thumbnailUrl || item.thumbnail_link,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (activePreviewFileId !== item.id) return;
+      ui.setPreviewDetail({
+        item,
+        thumbnailUrl: item.thumbnail_link,
+        error: err && err.message ? err.message : String(err),
+      });
+    } finally {
+      if (activePreviewController === ctrl) {
+        activePreviewController = null;
+      }
+    }
+  }
+
+  ui.mount(document.body);
+  recomputeFromCache(ui);
+  return { ui, cacheDb, selection };
+}
+
+initApp();

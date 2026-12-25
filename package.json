@@ -1,0 +1,12 @@
+{
+  "name": "pikpak-dedupe-helper",
+  "version": "1.0.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node --check dist/pikpak-dedupe-helper.user.js && node --check pikpak-dedupe-helper.user.js && node --check src/dedupe-core.js && node --check src/api.js && node --check src/cache-db.js && node --check src/dedupe-dhash.js && node --check src/dedupe-folders.js && node --check src/dedupe-engine.js && node --check src/selection.js && node --check src/ui-shadow.js && node --check src/main.js",
+    "test": "node --test tests/dedupe.test.mjs tests/crawler.test.mjs tests/milestone2.test.mjs tests/dhash.test.mjs tests/milestone4.test.mjs"
+  }
+}

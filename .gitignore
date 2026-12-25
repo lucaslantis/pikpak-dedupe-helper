@@ -1,0 +1,18 @@
+# Local v1 rollback backup
+.backup-v1/
+
+# Dependencies & logs
+node_modules/
+*.log
+
+# Secrets & local session state
+.env
+.env.*
+.handoffs/
+
+# OS metadata
+.DS_Store
+
+# Explicitly keep built userscript tracked for 1-click Tampermonkey install
+!dist/
+!dist/pikpak-dedupe-helper.user.js
