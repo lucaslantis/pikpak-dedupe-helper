@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PikPak Dedupe Helper
 // @namespace    local.pikpak.dedupe.helper
-// @version      2.1.0
-// @description  Smart Video Deduplicator v2.1.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap, Protected Folders Whitelist, persistent Not a Duplicate (Dismiss Group), Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
+// @version      2.2.0
+// @description  Smart Video Deduplicator v2.2.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap (with Partial mode & live-verified Merge B->A / A->B), Protected Folders Whitelist, persistent Not a Duplicate (Dismiss Group), Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
 // @match        https://mypikpak.com/*
 // @match        https://mypikpak.net/*
 // @match        https://pikpak.me/*
@@ -1370,7 +1370,7 @@
             parentId: group.parentId,
             status: 404,
             ids: groupFailed,
-            message: err.message || "Original folder not found (HTTP 404)",
+            message: err.message || "Original folder not found or trashed (HTTP 404)",
           });
           continue;
         }
@@ -1658,6 +1658,149 @@
       checkedCount: emptyIds.length + nonEmptyIds.length,
       total: uniqueIds.length,
       cancelled,
+    };
+  }
+
+  /**
+   * Paginated direct-child live lister for a single folder:
+   * 1) Lists all `trashed: false` + `PHASE_TYPE_COMPLETE` direct child files with full pagination.
+   * 2) Runs a separate `trashed: false` (without phase filter) paginated check for subfolders
+   *    and any non-trashed items (including pending downloads).
+   */
+  async function listFolderChildrenLive(options = {}) {
+    const {
+      apiBase,
+      folderId,
+      folderPath = "",
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      maxAuthRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+    } = options;
+
+    const cleanBase = typeof apiBase === "string" ? apiBase.trim().replace(/\/+$/, "") : "";
+    if (!ALLOWED_API_BASES.has(cleanBase)) {
+      throw new Error("listFolderChildrenLive requires an allowlisted PikPak apiBase");
+    }
+    const cleanId = typeof folderId === "string" ? folderId.trim() : "";
+    if (!cleanId) {
+      throw new Error("listFolderChildrenLive requires a non-empty folderId");
+    }
+
+    const files = [];
+    const seenFileIds = new Set();
+    const seenFileTokens = new Set();
+    let pageToken = "";
+
+    while (true) {
+      const url = buildListFilesUrl(cleanBase, cleanId, pageToken);
+      const data = await requestPikPakJsonWithRecovery({
+        apiBase: cleanBase,
+        url,
+        method: "GET",
+        expectedStatus: 200,
+        fetchFn,
+        getLocalStorage,
+        getSessionStorage,
+        maxRetries,
+        maxAuthRetries,
+        baseBackoffMs,
+        maxBackoffMs,
+        sleepFn,
+        controller,
+        onRetry,
+        onAuthPause,
+      });
+
+      const items = Array.isArray(data && data.files) ? data.files : [];
+      for (const item of items) {
+        if (!item || typeof item !== "object" || !item.id) continue;
+        if (item.trashed === true) continue;
+        if (item.kind === "drive#folder") continue;
+        const id = String(item.id).trim();
+        if (!id || seenFileIds.has(id)) continue;
+        seenFileIds.add(id);
+        const norm = normalizeFileRecord(item, folderPath);
+        if (!norm.parent_id) norm.parent_id = cleanId;
+        files.push(norm);
+      }
+
+      const nextToken = typeof data?.next_page_token === "string" ? data.next_page_token : "";
+      if (!nextToken || seenFileTokens.has(nextToken)) break;
+      seenFileTokens.add(nextToken);
+      pageToken = nextToken;
+    }
+
+    // Separate check for subfolders and all non-trashed items (omits phase=PHASE_TYPE_COMPLETE)
+    const subfolders = [];
+    const seenSubfolderIds = new Set();
+    const seenNonTrashedIds = new Set();
+    const seenAllTokens = new Set();
+    let allToken = "";
+
+    while (true) {
+      const params = new URLSearchParams();
+      params.set("parent_id", cleanId);
+      params.set("limit", "100");
+      params.set("filters", LIVE_EMPTY_FOLDER_FILTERS_JSON);
+      if (allToken) {
+        params.set("page_token", allToken);
+      }
+      const url = `${cleanBase}/drive/v1/files?${params.toString()}`;
+      const data = await requestPikPakJsonWithRecovery({
+        apiBase: cleanBase,
+        url,
+        method: "GET",
+        expectedStatus: 200,
+        fetchFn,
+        getLocalStorage,
+        getSessionStorage,
+        maxRetries,
+        maxAuthRetries,
+        baseBackoffMs,
+        maxBackoffMs,
+        sleepFn,
+        controller,
+        onRetry,
+        onAuthPause,
+      });
+
+      const items = Array.isArray(data && data.files) ? data.files : [];
+      for (const item of items) {
+        if (!item || typeof item !== "object" || !item.id) continue;
+        if (item.trashed === true) continue;
+        const id = String(item.id).trim();
+        if (!id) continue;
+        seenNonTrashedIds.add(id);
+        if (item.kind === "drive#folder" && !seenSubfolderIds.has(id)) {
+          seenSubfolderIds.add(id);
+          subfolders.push({
+            id,
+            parent_id: typeof item.parent_id === "string" && item.parent_id ? item.parent_id : cleanId,
+            name: typeof item.name === "string" ? item.name : "",
+          });
+        }
+      }
+
+      const nextToken = typeof data?.next_page_token === "string" ? data.next_page_token : "";
+      if (!nextToken || seenAllTokens.has(nextToken)) break;
+      seenAllTokens.add(nextToken);
+      allToken = nextToken;
+    }
+
+    return {
+      folderId: cleanId,
+      files,
+      subfolders,
+      hasSubfolders: subfolders.length > 0,
+      nonTrashedCount: seenNonTrashedIds.size,
     };
   }
 
@@ -3215,6 +3358,23 @@
     loose: 0.6,
   };
 
+  const FOLDER_PARTIAL_MODE = {
+    minContainment: 0.25,
+    minSharedCount: 3,
+  };
+
+  /**
+   * Returns canonical "hash::size" key for exact content matching, or "" if
+   * hash is empty or size is invalid.
+   */
+  function getExactContentKey(file) {
+    if (!file || typeof file !== "object") return "";
+    const hash = typeof file.hash === "string" ? file.hash.trim().toLowerCase() : "";
+    const size = Number(file.size);
+    if (!hash || !Number.isFinite(size) || size < 0) return "";
+    return `${hash}::${Math.floor(size)}`;
+  }
+
   /**
    * Normalizes a folder or file path to POSIX forward slashes with a leading slash
    * and no trailing slash (except root "/"). Returns "" for empty input.
@@ -3355,13 +3515,17 @@
     {
       preset = "balanced",
       threshold = null,
+      folderSensitivity = "preset",
       quarantineFolderName = "_Duplicates_Review",
       excludeParentIds = [],
     } = {}
   ) {
+    const isPartialMode = folderSensitivity === "partial" || preset === "partial";
     const activeThreshold =
       typeof threshold === "number" && Number.isFinite(threshold) && threshold > 0 && threshold <= 1
         ? threshold
+        : isPartialMode
+        ? FOLDER_PARTIAL_MODE.minContainment
         : FOLDER_OVERLAP_THRESHOLDS[preset] ?? FOLDER_OVERLAP_THRESHOLDS.balanced;
 
     const cleanQuarantineName = String(quarantineFolderName || "_Duplicates_Review")
@@ -3396,6 +3560,8 @@
           hashedFiles: [],
           hashSet: new Set(),
           filesByHash: new Map(),
+          exactKeySet: new Set(),
+          filesByExactKey: new Map(),
           totalBytes: 0,
         };
         folderMap.set(folderKey, entry);
@@ -3415,6 +3581,17 @@
           entry.filesByHash.set(hash, list);
         }
         list.push(file);
+
+        const exactKey = getExactContentKey(file);
+        if (exactKey) {
+          entry.exactKeySet.add(exactKey);
+          let exactList = entry.filesByExactKey.get(exactKey);
+          if (!exactList) {
+            exactList = [];
+            entry.filesByExactKey.set(exactKey, exactList);
+          }
+          exactList.push(file);
+        }
       }
     }
 
@@ -3477,11 +3654,34 @@
       const minSize = Math.min(size1, size2);
       if (unionCount <= 0 || minSize <= 0) continue;
 
-      const jaccard = intersectionCount / unionCount;
-      const containment = intersectionCount / minSize;
-      const score = Math.max(jaccard, containment);
+      let jaccard = intersectionCount / unionCount;
+      let containment = intersectionCount / minSize;
+      let score = Math.max(jaccard, containment);
+      let effectiveSharedCount = intersectionCount;
 
-      if (score + 1e-9 < activeThreshold) continue;
+      if (isPartialMode) {
+        const exactSize1 = f1.exactKeySet.size;
+        const exactSize2 = f2.exactKeySet.size;
+        const exactMinSize = Math.min(exactSize1, exactSize2);
+        if (exactMinSize < FOLDER_PARTIAL_MODE.minSharedCount) continue;
+
+        const smallerExact = exactSize1 <= exactSize2 ? f1.exactKeySet : f2.exactKeySet;
+        const largerExact = smallerExact === f1.exactKeySet ? f2.exactKeySet : f1.exactKeySet;
+        let sharedExactCount = 0;
+        for (const ek of smallerExact) {
+          if (largerExact.has(ek)) sharedExactCount += 1;
+        }
+        if (sharedExactCount < FOLDER_PARTIAL_MODE.minSharedCount) continue;
+        const exactUnion = exactSize1 + exactSize2 - sharedExactCount;
+        if (exactUnion <= 0) continue;
+        containment = sharedExactCount / exactMinSize;
+        jaccard = sharedExactCount / exactUnion;
+        score = Math.max(jaccard, containment);
+        effectiveSharedCount = sharedExactCount;
+        if (containment + 1e-9 < activeThreshold) continue;
+      } else if (score + 1e-9 < activeThreshold) {
+        continue;
+      }
 
       // Order Folder A as primary/larger reference, Folder B as subset/redundant target
       let primary = f1;
@@ -3502,18 +3702,40 @@
       const sharedFilesB = [];
       let recoverableBytes = 0;
 
-      const smallerHashSet = primary.hashSet.size <= secondary.hashSet.size ? primary.hashSet : secondary.hashSet;
-      const largerHashSet = smallerHashSet === primary.hashSet ? secondary.hashSet : primary.hashSet;
+      if (isPartialMode) {
+        const smallerExact =
+          primary.exactKeySet.size <= secondary.exactKeySet.size
+            ? primary.exactKeySet
+            : secondary.exactKeySet;
+        const largerExact =
+          smallerExact === primary.exactKeySet ? secondary.exactKeySet : primary.exactKeySet;
+        for (const ek of smallerExact) {
+          if (!largerExact.has(ek)) continue;
+          const hashPart = ek.slice(0, ek.indexOf("::"));
+          if (hashPart) sharedHashes.push(hashPart);
+          const listA = primary.filesByExactKey.get(ek) || [];
+          const listB = secondary.filesByExactKey.get(ek) || [];
+          for (const item of listA) sharedFilesA.push(item);
+          for (const item of listB) {
+            sharedFilesB.push(item);
+            recoverableBytes += Math.max(0, Number(item.size) || 0);
+          }
+        }
+      } else {
+        const smallerHashSet =
+          primary.hashSet.size <= secondary.hashSet.size ? primary.hashSet : secondary.hashSet;
+        const largerHashSet = smallerHashSet === primary.hashSet ? secondary.hashSet : primary.hashSet;
 
-      for (const h of smallerHashSet) {
-        if (!largerHashSet.has(h)) continue;
-        sharedHashes.push(h);
-        const listA = primary.filesByHash.get(h) || [];
-        const listB = secondary.filesByHash.get(h) || [];
-        for (const item of listA) sharedFilesA.push(item);
-        for (const item of listB) {
-          sharedFilesB.push(item);
-          recoverableBytes += Math.max(0, Number(item.size) || 0);
+        for (const h of smallerHashSet) {
+          if (!largerHashSet.has(h)) continue;
+          sharedHashes.push(h);
+          const listA = primary.filesByHash.get(h) || [];
+          const listB = secondary.filesByHash.get(h) || [];
+          for (const item of listA) sharedFilesA.push(item);
+          for (const item of listB) {
+            sharedFilesB.push(item);
+            recoverableBytes += Math.max(0, Number(item.size) || 0);
+          }
         }
       }
 
@@ -3545,7 +3767,7 @@
           uniqueHashCount: secondary.hashSet.size,
           totalBytes: secondary.totalBytes,
         },
-        sharedHashCount: intersectionCount,
+        sharedHashCount: effectiveSharedCount,
         sharedHashes,
         sharedFilesA,
         sharedFilesB,
@@ -3566,6 +3788,315 @@
     );
 
     return results;
+  }
+
+  /**
+   * Validates whether merging `sourceFolder` -> `targetFolder` is allowed.
+   * Blocks if either folder is missing a valid parentId, is root "/", is inside
+   * the quarantine folder (by ID or path), if source is protected, or if the
+   * folders are ancestor/descendant or identical.
+   */
+  function validateFolderMergeTargets(
+    sourceFolder,
+    targetFolder,
+    {
+      protectedFolders = [],
+      quarantineFolderId = "",
+      quarantineFolderName = "_Duplicates_Review",
+    } = {}
+  ) {
+    if (!sourceFolder || typeof sourceFolder !== "object") {
+      return { ok: false, reason: "Invalid source folder." };
+    }
+    if (!targetFolder || typeof targetFolder !== "object") {
+      return { ok: false, reason: "Invalid target folder." };
+    }
+
+    const sourceParentId =
+      typeof sourceFolder.parentId === "string" ? sourceFolder.parentId.trim() : "";
+    const targetParentId =
+      typeof targetFolder.parentId === "string" ? targetFolder.parentId.trim() : "";
+
+    if (!sourceParentId) {
+      return { ok: false, reason: "Cannot merge: source folder is missing a valid PikPak folder ID." };
+    }
+    if (!targetParentId) {
+      return { ok: false, reason: "Cannot merge: target folder is missing a valid PikPak folder ID." };
+    }
+    if (sourceParentId === targetParentId) {
+      return { ok: false, reason: "Cannot merge a folder into itself." };
+    }
+
+    const sourcePath = normalizeFolderPath(sourceFolder.path);
+    const targetPath = normalizeFolderPath(targetFolder.path);
+
+    if (!sourcePath || sourcePath === "/") {
+      return { ok: false, reason: "Cannot merge: source folder cannot be root '/'." };
+    }
+    if (!targetPath || targetPath === "/") {
+      return { ok: false, reason: "Cannot merge: target folder cannot be root '/'." };
+    }
+
+    const cleanQuarantineId =
+      typeof quarantineFolderId === "string" ? quarantineFolderId.trim() : "";
+    const quarantinePrefix = normalizeProtectedFolderPrefix(
+      quarantineFolderName || "_Duplicates_Review"
+    );
+
+    if (
+      (cleanQuarantineId && sourceParentId === cleanQuarantineId) ||
+      (quarantinePrefix && isPathProtected(sourcePath, [quarantinePrefix]))
+    ) {
+      return {
+        ok: false,
+        reason: `Cannot merge: source folder "${sourcePath}" is inside the Quarantine folder.`,
+      };
+    }
+    if (
+      (cleanQuarantineId && targetParentId === cleanQuarantineId) ||
+      (quarantinePrefix && isPathProtected(targetPath, [quarantinePrefix]))
+    ) {
+      return {
+        ok: false,
+        reason: `Cannot merge: target folder "${targetPath}" is inside the Quarantine folder.`,
+      };
+    }
+
+    if (isPathProtected(sourcePath, protectedFolders)) {
+      return {
+        ok: false,
+        reason: `Blocked: source folder "${sourcePath}" is a Protected Folder. Remove it from Protected Folders first.`,
+      };
+    }
+
+    if (isAncestorOrDescendantFolder(sourcePath, targetPath)) {
+      return {
+        ok: false,
+        reason: `Cannot merge ancestor/descendant folders ("${sourcePath}" and "${targetPath}").`,
+      };
+    }
+
+    return {
+      ok: true,
+      reason: "",
+      sourceFolder: { parentId: sourceParentId, path: sourcePath },
+      targetFolder: { parentId: targetParentId, path: targetPath },
+    };
+  }
+
+  /**
+   * Pure folder-merge planner:
+   * - Direct child files only (`parent_id === folder.parentId`); never moves or trashes subfolders.
+   * - Shared = exact non-empty `hash + size` match between source and target.
+   * - Everything else (including unhashed files & subtitles) is unique.
+   * - Classifies source files into `toMove`, `toQuarantine`, and `conflicts`
+   *   (case-insensitive filename collision with different content in target — left untouched in source).
+   */
+  function buildFolderMergePlan({
+    sourceFolder,
+    targetFolder,
+    files = null,
+    sourceFiles = null,
+    targetFiles = null,
+    protectedFolders = [],
+    quarantineFolderId = "",
+    quarantineFolderName = "_Duplicates_Review",
+  } = {}) {
+    const guard = validateFolderMergeTargets(sourceFolder, targetFolder, {
+      protectedFolders,
+      quarantineFolderId,
+      quarantineFolderName,
+    });
+
+    if (!guard.ok) {
+      return {
+        ok: false,
+        reason: guard.reason,
+        sourceFolder: sourceFolder
+          ? {
+              parentId: typeof sourceFolder.parentId === "string" ? sourceFolder.parentId.trim() : "",
+              path: normalizeFolderPath(sourceFolder.path),
+            }
+          : { parentId: "", path: "" },
+        targetFolder: targetFolder
+          ? {
+              parentId: typeof targetFolder.parentId === "string" ? targetFolder.parentId.trim() : "",
+              path: normalizeFolderPath(targetFolder.path),
+            }
+          : { parentId: "", path: "" },
+        toMove: [],
+        toQuarantine: [],
+        conflicts: [],
+        toMoveIds: [],
+        toQuarantineIds: [],
+        conflictIds: [],
+        totalMoveBytes: 0,
+        totalQuarantineBytes: 0,
+      };
+    }
+
+    const { parentId: srcPid } = guard.sourceFolder;
+    const { parentId: tgtPid } = guard.targetFolder;
+
+    const rawSourceList = Array.isArray(sourceFiles)
+      ? sourceFiles
+      : Array.isArray(files)
+      ? files
+      : [];
+    const rawTargetList = Array.isArray(targetFiles)
+      ? targetFiles
+      : Array.isArray(files)
+      ? files
+      : [];
+
+    const isDirectChildFile = (f, expectedParentId) =>
+      Boolean(
+        f &&
+          typeof f === "object" &&
+          typeof f.id === "string" &&
+          f.id.trim() &&
+          f.trashed !== true &&
+          f.kind !== "drive#folder" &&
+          typeof f.parent_id === "string" &&
+          f.parent_id.trim() === expectedParentId
+      );
+
+    const directSourceFiles = [];
+    const seenSourceIds = new Set();
+    for (const f of rawSourceList) {
+      if (!isDirectChildFile(f, srcPid)) continue;
+      const id = f.id.trim();
+      if (seenSourceIds.has(id)) continue;
+      seenSourceIds.add(id);
+      directSourceFiles.push(f);
+    }
+
+    const directTargetFiles = [];
+    const seenTargetIds = new Set();
+    for (const f of rawTargetList) {
+      if (!isDirectChildFile(f, tgtPid)) continue;
+      const id = f.id.trim();
+      if (seenTargetIds.has(id)) continue;
+      seenTargetIds.add(id);
+      directTargetFiles.push(f);
+    }
+
+    const targetByContentKey = new Map();
+    const targetLowerNames = new Set();
+
+    for (const tf of directTargetFiles) {
+      const contentKey = getExactContentKey(tf);
+      if (contentKey) {
+        let idSet = targetByContentKey.get(contentKey);
+        if (!idSet) {
+          idSet = new Set();
+          targetByContentKey.set(contentKey, idSet);
+        }
+        idSet.add(tf.id.trim());
+      }
+      const lowerName = typeof tf.name === "string" ? tf.name.trim().toLowerCase() : "";
+      if (lowerName) {
+        targetLowerNames.add(lowerName);
+      }
+    }
+
+    const sortFilesDeterministically = (a, b) =>
+      String(a.name || "").localeCompare(String(b.name || "")) ||
+      String(a.id || "").localeCompare(String(b.id || ""));
+    directSourceFiles.sort(sortFilesDeterministically);
+
+    const toMove = [];
+    const toQuarantine = [];
+    const conflicts = [];
+    let totalMoveBytes = 0;
+    let totalQuarantineBytes = 0;
+
+    for (const sf of directSourceFiles) {
+      const srcId = sf.id.trim();
+      const contentKey = getExactContentKey(sf);
+      let hasTargetExactMatch = false;
+      if (contentKey && targetByContentKey.has(contentKey)) {
+        const targetIds = targetByContentKey.get(contentKey);
+        for (const tid of targetIds) {
+          if (tid !== srcId) {
+            hasTargetExactMatch = true;
+            break;
+          }
+        }
+      }
+
+      if (hasTargetExactMatch) {
+        toQuarantine.push(sf);
+        totalQuarantineBytes += Math.max(0, Number(sf.size) || 0);
+        continue;
+      }
+
+      const lowerName = typeof sf.name === "string" ? sf.name.trim().toLowerCase() : "";
+      if (lowerName && targetLowerNames.has(lowerName)) {
+        conflicts.push(sf);
+      } else {
+        toMove.push(sf);
+        totalMoveBytes += Math.max(0, Number(sf.size) || 0);
+      }
+    }
+
+    const toMoveIds = toMove.map((f) => f.id.trim()).sort();
+    const toQuarantineIds = toQuarantine.map((f) => f.id.trim()).sort();
+    const conflictIds = conflicts.map((f) => f.id.trim()).sort();
+
+    return {
+      ok: true,
+      reason: "",
+      sourceFolder: guard.sourceFolder,
+      targetFolder: guard.targetFolder,
+      toMove,
+      toQuarantine,
+      conflicts,
+      toMoveIds,
+      toQuarantineIds,
+      conflictIds,
+      totalMoveBytes,
+      totalQuarantineBytes,
+    };
+  }
+
+  function areSortedStringArraysEqual(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Compares two merge plans by their sorted `{ toMoveIds, toQuarantineIds, conflictIds }` sets.
+   */
+  function areFolderMergePlansEqual(planA, planB) {
+    if (!planA || !planB || !planA.ok || !planB.ok) return false;
+    const moveA = Array.isArray(planA.toMoveIds)
+      ? planA.toMoveIds.slice().sort()
+      : (Array.isArray(planA.toMove) ? planA.toMove.map((f) => f.id.trim()) : []).sort();
+    const moveB = Array.isArray(planB.toMoveIds)
+      ? planB.toMoveIds.slice().sort()
+      : (Array.isArray(planB.toMove) ? planB.toMove.map((f) => f.id.trim()) : []).sort();
+    const quarA = Array.isArray(planA.toQuarantineIds)
+      ? planA.toQuarantineIds.slice().sort()
+      : (Array.isArray(planA.toQuarantine) ? planA.toQuarantine.map((f) => f.id.trim()) : []).sort();
+    const quarB = Array.isArray(planB.toQuarantineIds)
+      ? planB.toQuarantineIds.slice().sort()
+      : (Array.isArray(planB.toQuarantine) ? planB.toQuarantine.map((f) => f.id.trim()) : []).sort();
+    const confA = Array.isArray(planA.conflictIds)
+      ? planA.conflictIds.slice().sort()
+      : (Array.isArray(planA.conflicts) ? planA.conflicts.map((f) => f.id.trim()) : []).sort();
+    const confB = Array.isArray(planB.conflictIds)
+      ? planB.conflictIds.slice().sort()
+      : (Array.isArray(planB.conflicts) ? planB.conflicts.map((f) => f.id.trim()) : []).sort();
+
+    return (
+      areSortedStringArraysEqual(moveA, moveB) &&
+      areSortedStringArraysEqual(quarA, quarB) &&
+      areSortedStringArraysEqual(confA, confB)
+    );
   }
 
   // === MODULE: src/dedupe-engine.js ===
@@ -4191,6 +4722,7 @@
       dhashThreshold = null,
       visualDurationGuard = true,
       folderOverlapThreshold = null,
+      folderSensitivity = "preset",
       protectedFolders = [],
       dismissedGroups = [],
     } = {}
@@ -4487,6 +5019,7 @@
     const rawFolderGroups = detectFolderDuplicates(validFiles, {
       preset: activePreset.id,
       threshold: folderOverlapThreshold,
+      folderSensitivity,
       quarantineFolderName,
       excludeParentIds,
     });
@@ -5828,8 +6361,10 @@
     display: flex;
   }
   .ppd-confirm-dialog {
-    width: 480px;
+    width: 540px;
     max-width: 100%;
+    max-height: 88vh;
+    overflow-y: auto;
     background: #161b22;
     border: 1px solid #30363d;
     border-radius: 10px;
@@ -5838,6 +6373,63 @@
     flex-direction: column;
     gap: 12px;
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.7);
+  }
+  .ppd-confirm-preview {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 10px;
+    font-size: 12px;
+  }
+  .ppd-confirm-preview.visible {
+    display: flex;
+  }
+  .ppd-confirm-paths {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: #e6edf3;
+    word-break: break-all;
+  }
+  .ppd-confirm-counts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .ppd-confirm-file-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ppd-confirm-file-list {
+    max-height: 110px;
+    overflow-y: auto;
+    background: #161b22;
+    border: 1px solid #21262d;
+    border-radius: 5px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    color: #c9d1d9;
+  }
+  .ppd-folder-sensitivity-bar {
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 8px 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .ppd-folder-sensitivity-bar.collapsed {
+    display: none;
   }
   .ppd-confirm-title {
     margin: 0;
@@ -6147,6 +6739,7 @@
     onRestoreAllDismissed = () => {},
     onSelectFolderOverlap = () => {},
     onRequestTrashFolder = () => {},
+    onRequestMergeFolders = () => {},
     onPageChange = () => {},
   } = {}) {
     const host = doc.createElement("div");
@@ -6384,6 +6977,7 @@
       onFilterChange({
         tier: activeTier,
         preset: presetSelect.value,
+        folderSensitivity: folderSensitivitySelect.value,
         dhashThreshold: customDhashThreshold,
         visualDurationGuard: durationGuardCheckbox.checked,
         keyword: keywordInput.value,
@@ -6392,6 +6986,34 @@
         sortBy: sortSelect.value,
       });
     }
+
+    const folderSensitivitySelect = createEl(
+      doc,
+      "select",
+      {
+        className: "ppd-select",
+        onChange: emitFilterState,
+      },
+      [
+        createEl(doc, "option", { value: "preset", textContent: "Preset (default)" }),
+        createEl(doc, "option", { value: "partial", textContent: "Partial (>=25%, >=3 shared)" }),
+      ]
+    );
+    folderSensitivitySelect.value = "preset";
+
+    const folderSensitivityBar = createEl(
+      doc,
+      "div",
+      { className: "ppd-folder-sensitivity-bar collapsed" },
+      [
+        createEl(doc, "span", {
+          className: "ppd-label",
+          textContent:
+            "Folder Overlap Sensitivity (applies to Folders tab only; leaves global file preset unchanged):",
+        }),
+        folderSensitivitySelect,
+      ]
+    );
 
     const tierTabs = {};
     const tierDefs = [
@@ -6417,6 +7039,7 @@
             for (const key of Object.keys(tierTabs)) {
               tierTabs[key].classList.toggle("active", key === activeTier);
             }
+            folderSensitivityBar.classList.toggle("collapsed", activeTier !== "folders");
             emitFilterState();
           },
         });
@@ -6771,6 +7394,7 @@
     // Confirmation Modal inside Shadow DOM
     const confirmTitle = createEl(doc, "h3", { className: "ppd-confirm-title", textContent: "" });
     const confirmSummary = createEl(doc, "div", { className: "ppd-confirm-summary", textContent: "" });
+    const confirmPreviewBox = createEl(doc, "div", { className: "ppd-confirm-preview" });
     const confirmNote = createEl(doc, "div", { className: "ppd-confirm-note", textContent: "" });
     const confirmLockAlert = createEl(doc, "div", { className: "ppd-lock-alert", textContent: "" });
     let confirmCallback = null;
@@ -6797,17 +7421,46 @@
       createEl(doc, "div", { className: "ppd-confirm-dialog" }, [
         confirmTitle,
         confirmSummary,
+        confirmPreviewBox,
         confirmNote,
         confirmLockAlert,
         createEl(doc, "div", { className: "ppd-row" }, [confirmCancelBtn, confirmProceedBtn]),
       ]),
     ]);
 
+    function clearConfirmPreview() {
+      while (confirmPreviewBox.firstChild) {
+        confirmPreviewBox.removeChild(confirmPreviewBox.firstChild);
+      }
+      confirmPreviewBox.classList.remove("visible");
+    }
+
+    function renderMergePreviewSection(titleText, files) {
+      if (!Array.isArray(files) || files.length === 0) return null;
+      const listEl = createEl(
+        doc,
+        "div",
+        { className: "ppd-confirm-file-list" },
+        files.map((f) =>
+          createEl(doc, "div", {
+            textContent: `${f.name || f.id} (${formatByteSize(f.size || 0)})`,
+          })
+        )
+      );
+      return createEl(doc, "div", { className: "ppd-confirm-file-section" }, [
+        createEl(doc, "span", { className: "ppd-label", textContent: titleText }),
+        listEl,
+      ]);
+    }
+
     function openConfirmModal({
       mode = "default",
       folder = null,
       sharedFiles = [],
       side = "B",
+      plan = null,
+      trashEmptyFolders = false,
+      staleWarning = "",
       title = "",
       summary = "",
       extraNote = "",
@@ -6817,11 +7470,14 @@
       lockMessage = "",
       onConfirm = null,
     }) {
+      clearConfirmPreview();
+
       let resolvedTitle = title;
       let resolvedSummary = summary;
       let resolvedNote = extraNote || "";
       let resolvedProceedLabel = proceedLabel || "Confirm";
       let resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
+      let resolvedBlocked = Boolean(lockBlocked);
 
       if (mode === "trash-folder" && folder) {
         const sideLabel = side === "A" ? "Folder A" : "Folder B";
@@ -6842,6 +7498,74 @@
             : `Note: Any subfolders inside "${folderPath}" will also move to PikPak Trash (recoverable from PikPak Trash).`);
         resolvedProceedLabel = proceedLabel || `Trash ${sideLabel}`;
         resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
+      } else if (mode === "merge-folders" && plan) {
+        const moveCount = Array.isArray(plan.toMove) ? plan.toMove.length : 0;
+        const quarCount = Array.isArray(plan.toQuarantine) ? plan.toQuarantine.length : 0;
+        const conflictCount = Array.isArray(plan.conflicts) ? plan.conflicts.length : 0;
+        const srcPath = (plan.sourceFolder && plan.sourceFolder.path) || "/";
+        const tgtPath = (plan.targetFolder && plan.targetFolder.path) || "/";
+
+        resolvedTitle = title || (staleWarning ? "Reconfirm Updated Folder Merge" : "Confirm Folder Merge");
+        resolvedSummary =
+          summary ||
+          "Live-verified merge of direct child files only. Subfolders are never moved or trashed, and 1-Click Undo restores both moved and quarantined files back to the source folder.";
+
+        confirmPreviewBox.appendChild(
+          createEl(doc, "div", { className: "ppd-confirm-paths" }, [
+            createEl(doc, "div", { textContent: `Source: ${srcPath}` }),
+            createEl(doc, "div", { textContent: `Target: ${tgtPath}` }),
+          ])
+        );
+        confirmPreviewBox.appendChild(
+          createEl(doc, "div", { className: "ppd-confirm-counts" }, [
+            createEl(doc, "span", {
+              className: "ppd-badge ppd-badge-recoverable",
+              textContent: `Move to target: ${moveCount} (${formatByteSize(plan.totalMoveBytes || 0)})`,
+            }),
+            createEl(doc, "span", {
+              className: "ppd-badge",
+              textContent: `Quarantine shared: ${quarCount} (${formatByteSize(plan.totalQuarantineBytes || 0)})`,
+            }),
+            createEl(doc, "span", {
+              className: "ppd-badge",
+              textContent: `Conflicts (left in source): ${conflictCount}`,
+            }),
+          ])
+        );
+
+        const moveSec = renderMergePreviewSection(`Files to Move to Target (${moveCount})`, plan.toMove);
+        const quarSec = renderMergePreviewSection(
+          `Shared Duplicates to Quarantine (${quarCount})`,
+          plan.toQuarantine
+        );
+        const confSec = renderMergePreviewSection(
+          `Filename Conflicts — Left Untouched in Source (${conflictCount})`,
+          plan.conflicts
+        );
+        if (moveSec) confirmPreviewBox.appendChild(moveSec);
+        if (quarSec) confirmPreviewBox.appendChild(quarSec);
+        if (confSec) confirmPreviewBox.appendChild(confSec);
+        confirmPreviewBox.classList.add("visible");
+
+        const notes = [];
+        if (staleWarning) notes.push(staleWarning);
+        if (conflictCount > 0) {
+          notes.push(
+            `${conflictCount} filename conflict(s) with different content will be left untouched in "${srcPath}" (never overwritten or auto-renamed).`
+          );
+        }
+        if (trashEmptyFolders) {
+          notes.push(
+            `Empty-folder cleanup is ON: "${srcPath}" will be moved to PikPak Trash only if live-verified completely empty after merge.`
+          );
+        }
+        if (moveCount === 0 && quarCount === 0) {
+          notes.push("No direct child files to move or quarantine.");
+          resolvedBlocked = true;
+        }
+        resolvedNote = extraNote || notes.join(" ");
+        resolvedProceedLabel = proceedLabel || `Merge (${moveCount} Move, ${quarCount} Quarantine)`;
+        resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-primary";
       }
 
       confirmTitle.textContent = resolvedTitle;
@@ -6850,15 +7574,16 @@
       confirmNote.classList.toggle("visible", Boolean(resolvedNote));
       confirmProceedBtn.textContent = resolvedProceedLabel;
       confirmProceedBtn.className = resolvedProceedClass;
-      confirmProceedBtn.disabled = Boolean(lockBlocked);
+      confirmProceedBtn.disabled = resolvedBlocked;
       confirmLockAlert.textContent = lockMessage;
-      confirmLockAlert.classList.toggle("visible", Boolean(lockBlocked && lockMessage));
-      confirmCallback = lockBlocked ? null : onConfirm;
+      confirmLockAlert.classList.toggle("visible", Boolean(resolvedBlocked && lockMessage));
+      confirmCallback = resolvedBlocked ? null : onConfirm;
       confirmOverlay.classList.add("open");
     }
 
     function closeConfirmModal() {
       confirmOverlay.classList.remove("open");
+      clearConfirmPreview();
       confirmCallback = null;
     }
 
@@ -7059,7 +7784,7 @@
     const modal = createEl(doc, "div", { className: "ppd-modal" }, [
       createEl(doc, "div", { className: "ppd-header" }, [
         createEl(doc, "div", { className: "ppd-title-wrap" }, [
-          createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.1" }),
+          createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.2" }),
           cachedBadge,
           recoverableBadge,
           selectedBadge,
@@ -7125,6 +7850,7 @@
           ]),
           protectedPanel,
           dismissedPanel,
+          folderSensitivityBar,
           dhashBar,
         ]),
         groupsContainer,
@@ -7583,7 +8309,53 @@
         onClick: () => onRequestTrashFolder(fg, "B"),
       });
 
-      const actionButtons = [selectABtn, selectBBtn, trashABtn, trashBBtn];
+      const mergeBtoAGuard = validateFolderMergeTargets(fg.folderB, fg.folderA, {
+        protectedFolders,
+        quarantineFolderId,
+        quarantineFolderName,
+      });
+      const mergeAtoBGuard = validateFolderMergeTargets(fg.folderA, fg.folderB, {
+        protectedFolders,
+        quarantineFolderId,
+        quarantineFolderName,
+      });
+
+      const mergeBtoABtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-primary ppd-btn-sm",
+        type: "button",
+        textContent: "Merge B -> A",
+        disabled: !mergeBtoAGuard.ok,
+        title: mergeBtoAGuard.ok
+          ? `Move unique direct files from ${fg.folderB.path} to ${fg.folderA.path} and quarantine shared duplicates`
+          : mergeBtoAGuard.reason,
+        onClick: () =>
+          onRequestMergeFolders(fg, "B_TO_A", {
+            trashEmptyFolders: Boolean(trashEmptyFoldersCheckbox.checked),
+          }),
+      });
+
+      const mergeAtoBBtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-primary ppd-btn-sm",
+        type: "button",
+        textContent: "Merge A -> B",
+        disabled: !mergeAtoBGuard.ok,
+        title: mergeAtoBGuard.ok
+          ? `Move unique direct files from ${fg.folderA.path} to ${fg.folderB.path} and quarantine shared duplicates`
+          : mergeAtoBGuard.reason,
+        onClick: () =>
+          onRequestMergeFolders(fg, "A_TO_B", {
+            trashEmptyFolders: Boolean(trashEmptyFoldersCheckbox.checked),
+          }),
+      });
+
+      const actionButtons = [
+        mergeBtoABtn,
+        mergeAtoBBtn,
+        selectABtn,
+        selectBBtn,
+        trashABtn,
+        trashBBtn,
+      ];
       if (!protA && fg.folderA.path && fg.folderA.path !== "/") {
         actionButtons.push(
           createEl(doc, "button", {
@@ -8087,6 +8859,546 @@
     };
   }
 
+  /**
+   * Live-verified Folder Merge orchestrator:
+   * a) Re-lists source & target live with full pagination, rebuilds plan, and aborts for
+   *    reconfirmation if `{ toMove, toQuarantine, conflicts }` changed since confirmation.
+   * b) Creates ONE progressive Undo receipt (`sourceFolder.parentId` as `original_parent_id`)
+   *    and moves `toMove` files to target via `batchMoveFiles`.
+   * c) Re-lists target live and verifies every moved file ID arrived before quarantining.
+   * d) For each `toQuarantine` file, verifies a live `hash + size` counterpart (`id !== source.id`)
+   *    exists in target, then moves source copy to `_Duplicates_Review` and appends to the SAME receipt.
+   * e) Trashes source folder ONLY if `trashEmptyFolders` is ON AND `isFolderLiveEmpty` returns true.
+   */
+  async function executeFolderMergeLive({
+    apiBase,
+    sourceFolder,
+    targetFolder,
+    confirmedPlan,
+    quarantineFolderId = "",
+    quarantineFolderName = DEFAULT_QUARANTINE_FOLDER_NAME,
+    protectedFolders = [],
+    trashEmptyFolders = false,
+    cacheDb,
+    controller = null,
+    fetchFn,
+    getLocalStorage,
+    getSessionStorage,
+    maxRetries,
+    maxAuthRetries,
+    baseBackoffMs,
+    maxBackoffMs,
+    sleepFn,
+    chunkSize = DEFAULT_BATCH_CHUNK_SIZE,
+    now = () => new Date(),
+    onStatus = null,
+    onRetry = null,
+    onAuthPause = null,
+    onReceiptDownload = null,
+  } = {}) {
+    const activeController = controller || createActionController();
+    const apiCommon = {
+      apiBase,
+      controller: activeController,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      maxAuthRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      onRetry,
+      onAuthPause,
+    };
+
+    let activeQuarantineId = typeof quarantineFolderId === "string" ? quarantineFolderId.trim() : "";
+
+    const setStatusMsg = (msg) => {
+      if (typeof onStatus === "function") onStatus(msg);
+    };
+
+    // Step a: Re-list source & target live with full pagination and rebuild plan
+    setStatusMsg(`Verifying live contents of "${sourceFolder?.path || ""}" and "${targetFolder?.path || ""}"...`);
+
+    const preGuard = validateFolderMergeTargets(sourceFolder, targetFolder, {
+      protectedFolders,
+      quarantineFolderId: activeQuarantineId,
+      quarantineFolderName,
+    });
+    if (!preGuard.ok) {
+      return {
+        status: "blocked",
+        reason: preGuard.reason,
+        livePlan: null,
+        movedIds: [],
+        quarantinedIds: [],
+        unverifiedQuarantineIds: [],
+        conflicts: [],
+        locationUpdates: [],
+        receipt: null,
+        trashedSourceFolder: false,
+        quarantineFolderId: activeQuarantineId,
+      };
+    }
+
+    let liveSource;
+    let liveTarget;
+    try {
+      liveSource = await listFolderChildrenLive({
+        ...apiCommon,
+        folderId: preGuard.sourceFolder.parentId,
+        folderPath: preGuard.sourceFolder.path,
+      });
+      liveTarget = await listFolderChildrenLive({
+        ...apiCommon,
+        folderId: preGuard.targetFolder.parentId,
+        folderPath: preGuard.targetFolder.path,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return {
+          status: "cancelled",
+          reason: "Folder merge cancelled during live verification.",
+          livePlan: null,
+          movedIds: [],
+          quarantinedIds: [],
+          unverifiedQuarantineIds: [],
+          conflicts: [],
+          locationUpdates: [],
+          receipt: null,
+          trashedSourceFolder: false,
+          quarantineFolderId: activeQuarantineId,
+        };
+      }
+      throw err;
+    }
+
+    const livePlan = buildFolderMergePlan({
+      sourceFolder: preGuard.sourceFolder,
+      targetFolder: preGuard.targetFolder,
+      sourceFiles: liveSource.files,
+      targetFiles: liveTarget.files,
+      protectedFolders,
+      quarantineFolderId: activeQuarantineId,
+      quarantineFolderName,
+    });
+
+    if (!livePlan.ok) {
+      return {
+        status: "blocked",
+        reason: livePlan.reason,
+        livePlan,
+        movedIds: [],
+        quarantinedIds: [],
+        unverifiedQuarantineIds: [],
+        conflicts: [],
+        locationUpdates: [],
+        receipt: null,
+        trashedSourceFolder: false,
+        quarantineFolderId: activeQuarantineId,
+      };
+    }
+
+    if (!areFolderMergePlansEqual(confirmedPlan, livePlan)) {
+      return {
+        status: "stale_plan",
+        reason:
+          "Folder contents changed since preview. Review the updated live plan and confirm again.",
+        livePlan,
+        movedIds: [],
+        quarantinedIds: [],
+        unverifiedQuarantineIds: [],
+        conflicts: livePlan.conflicts,
+        locationUpdates: [],
+        receipt: null,
+        trashedSourceFolder: false,
+        quarantineFolderId: activeQuarantineId,
+      };
+    }
+
+    // Step b: Create ONE progressive Undo receipt covering both moved and quarantined files
+    const allPlannedItems = [...livePlan.toMove, ...livePlan.toQuarantine].map((f) => ({
+      id: f.id,
+      name: f.name,
+      original_parent_id: livePlan.sourceFolder.parentId,
+      original_path: f.path || `${livePlan.sourceFolder.path}/${f.name}`,
+    }));
+
+    const plannedReceipt =
+      allPlannedItems.length > 0
+        ? buildMoveReceipt({
+            targetFolderId: livePlan.targetFolder.parentId,
+            items: allPlannedItems,
+            now: typeof now === "function" ? now() : now,
+            status: "in_progress",
+          })
+        : null;
+
+    let receiptSavedOnce = false;
+    let confirmedReceiptIds = [];
+    let movedIds = [];
+    let quarantinedIds = [];
+    let unverifiedQuarantineIds = [];
+    const locationUpdates = [];
+    let latestSavedReceipt = null;
+
+    async function persistProgressiveReceipt(status, uncertainIds = []) {
+      if (!plannedReceipt || !cacheDb) return null;
+      if (confirmedReceiptIds.length === 0 && uncertainIds.length === 0) {
+        if (receiptSavedOnce) {
+          await cacheDb.deleteReceipt(plannedReceipt.receiptId);
+          receiptSavedOnce = false;
+        }
+        latestSavedReceipt = null;
+        return null;
+      }
+      const filtered = filterReceiptToMovedIds(plannedReceipt, confirmedReceiptIds, {
+        status,
+        uncertainIds,
+      });
+      await cacheDb.saveReceipt(filtered);
+      receiptSavedOnce = true;
+      latestSavedReceipt = filtered;
+      return filtered;
+    }
+
+    async function recordLocationUpdates(items, newParentId, newFolderPath) {
+      const cleanFolder = newFolderPath.replace(/\/+$/, "");
+      const updates = items.map((item) => ({
+        id: item.id,
+        parent_id: newParentId,
+        path: `${cleanFolder}/${item.name}`,
+      }));
+      if (updates.length > 0) {
+        if (cacheDb) {
+          await cacheDb.updateFilesLocation(updates);
+        }
+        locationUpdates.push(...updates);
+      }
+    }
+
+    // Move unique files (`toMove`) to target folder
+    if (livePlan.toMove.length > 0) {
+      setStatusMsg(
+        `Moving ${livePlan.toMove.length} unique file(s) from "${livePlan.sourceFolder.path}" to "${livePlan.targetFolder.path}"...`
+      );
+      try {
+        const moveRes = await batchMoveFiles({
+          ...apiCommon,
+          ids: livePlan.toMove.map((f) => f.id),
+          targetParentId: livePlan.targetFolder.parentId,
+          chunkSize,
+          async onChunkSuccess(_chunk, confirmedMovedSoFar) {
+            confirmedReceiptIds = confirmedMovedSoFar.slice();
+            await persistProgressiveReceipt("in_progress");
+          },
+          onProgress({ processed, total, chunkIndex, chunkCount }) {
+            setStatusMsg(
+              `Merging: moved ${processed}/${total} unique file(s) (chunk ${chunkIndex}/${chunkCount})...`
+            );
+          },
+        });
+        movedIds = moveRes.movedIds.slice();
+        confirmedReceiptIds = movedIds.slice();
+
+        if (moveRes.cancelled) {
+          const movedSet = new Set(movedIds);
+          await recordLocationUpdates(
+            livePlan.toMove.filter((f) => movedSet.has(f.id)),
+            livePlan.targetFolder.parentId,
+            livePlan.targetFolder.path
+          );
+          const r = await persistProgressiveReceipt("partial_cancelled");
+          if (r && typeof onReceiptDownload === "function") onReceiptDownload(r);
+          return {
+            status: "cancelled",
+            reason: `Folder merge cancelled after moving ${movedIds.length}/${livePlan.toMove.length} unique file(s).`,
+            livePlan,
+            movedIds,
+            quarantinedIds: [],
+            unverifiedQuarantineIds: [],
+            conflicts: livePlan.conflicts,
+            locationUpdates,
+            receipt: r,
+            trashedSourceFolder: false,
+            quarantineFolderId: activeQuarantineId,
+          };
+        }
+      } catch (err) {
+        movedIds = Array.isArray(err && err.movedIds) ? err.movedIds.slice() : movedIds;
+        confirmedReceiptIds = movedIds.slice();
+        const isNetworkMidFlight = (!err || !err.status || err.status === 0) && err?.name !== "AbortError";
+        const uncertainIds =
+          isNetworkMidFlight && Array.isArray(err.failedChunkIds) ? err.failedChunkIds : [];
+        const movedSet = new Set(movedIds);
+        await recordLocationUpdates(
+          livePlan.toMove.filter((f) => movedSet.has(f.id)),
+          livePlan.targetFolder.parentId,
+          livePlan.targetFolder.path
+        );
+        const r = await persistProgressiveReceipt("partial_error", uncertainIds);
+        if (r && typeof onReceiptDownload === "function") onReceiptDownload(r);
+        return {
+          status: "error",
+          reason: `Folder merge stopped during Move after ${movedIds.length}/${livePlan.toMove.length} file(s): ${err && err.message ? err.message : String(err)}`,
+          livePlan,
+          movedIds,
+          quarantinedIds: [],
+          unverifiedQuarantineIds: [],
+          conflicts: livePlan.conflicts,
+          locationUpdates,
+          receipt: r,
+          trashedSourceFolder: false,
+          quarantineFolderId: activeQuarantineId,
+        };
+      }
+    }
+
+    // Step c: Re-list target live and verify every moved file ID arrived
+    let liveTargetAfterMove = liveTarget;
+    if (movedIds.length > 0) {
+      setStatusMsg(`Verifying ${movedIds.length} moved file(s) arrived in "${livePlan.targetFolder.path}"...`);
+      try {
+        liveTargetAfterMove = await listFolderChildrenLive({
+          ...apiCommon,
+          folderId: livePlan.targetFolder.parentId,
+          folderPath: livePlan.targetFolder.path,
+        });
+      } catch (err) {
+        const status = err && err.name === "AbortError" ? "cancelled" : "error";
+        const r = await persistProgressiveReceipt(
+          status === "cancelled" ? "partial_cancelled" : "partial_error"
+        );
+        if (r && typeof onReceiptDownload === "function") onReceiptDownload(r);
+        return {
+          status,
+          reason:
+            status === "cancelled"
+              ? "Folder merge cancelled while verifying moved files. Partial Undo receipt saved."
+              : `Failed to verify moved files in target: ${err && err.message ? err.message : String(err)}`,
+          livePlan,
+          movedIds,
+          quarantinedIds: [],
+          unverifiedQuarantineIds: [],
+          conflicts: livePlan.conflicts,
+          locationUpdates,
+          receipt: r,
+          trashedSourceFolder: false,
+          quarantineFolderId: activeQuarantineId,
+        };
+      }
+
+      const arrivedIdSet = new Set(liveTargetAfterMove.files.map((f) => f.id));
+      const arrivedMovedIds = movedIds.filter((id) => arrivedIdSet.has(id));
+      const missingMovedIds = movedIds.filter((id) => !arrivedIdSet.has(id));
+
+      const arrivedSet = new Set(arrivedMovedIds);
+      await recordLocationUpdates(
+        livePlan.toMove.filter((f) => arrivedSet.has(f.id)),
+        livePlan.targetFolder.parentId,
+        livePlan.targetFolder.path
+      );
+
+      if (missingMovedIds.length > 0) {
+        const r = await persistProgressiveReceipt("partial_error");
+        if (r && typeof onReceiptDownload === "function") onReceiptDownload(r);
+        return {
+          status: "verify_failed",
+          reason: `Verification failed: ${missingMovedIds.length} moved file(s) not found in "${livePlan.targetFolder.path}". Stopped before quarantining duplicates; partial Undo receipt saved.`,
+          livePlan,
+          movedIds,
+          arrivedMovedIds,
+          missingMovedIds,
+          quarantinedIds: [],
+          unverifiedQuarantineIds: [],
+          conflicts: livePlan.conflicts,
+          locationUpdates,
+          receipt: r,
+          trashedSourceFolder: false,
+          quarantineFolderId: activeQuarantineId,
+        };
+      }
+    }
+
+    // Step d: Verify live hash + size match in target for each toQuarantine file, then quarantine
+    if (livePlan.toQuarantine.length > 0) {
+      const liveTargetExactMap = new Map();
+      for (const tf of liveTargetAfterMove.files) {
+        const key = getExactContentKey(tf);
+        if (!key) continue;
+        let idSet = liveTargetExactMap.get(key);
+        if (!idSet) {
+          idSet = new Set();
+          liveTargetExactMap.set(key, idSet);
+        }
+        idSet.add(tf.id);
+      }
+
+      const verifiedQuarantine = [];
+      for (const qf of livePlan.toQuarantine) {
+        const key = getExactContentKey(qf);
+        let hasLiveCounterpart = false;
+        if (key && liveTargetExactMap.has(key)) {
+          for (const tid of liveTargetExactMap.get(key)) {
+            if (tid !== qf.id) {
+              hasLiveCounterpart = true;
+              break;
+            }
+          }
+        }
+        if (hasLiveCounterpart) {
+          verifiedQuarantine.push(qf);
+        } else {
+          unverifiedQuarantineIds.push(qf.id);
+        }
+      }
+
+      if (verifiedQuarantine.length > 0) {
+        let qFolder = null;
+        try {
+          setStatusMsg(`Finding or creating quarantine folder '${quarantineFolderName}'...`);
+          qFolder = await findOrCreateQuarantineFolder({
+            ...apiCommon,
+            name: quarantineFolderName,
+          });
+          activeQuarantineId = qFolder.id;
+          if (cacheDb) {
+            await cacheDb.setMeta("quarantineFolderId", qFolder.id);
+          }
+
+          setStatusMsg(
+            `Quarantining ${verifiedQuarantine.length} verified duplicate(s) from "${livePlan.sourceFolder.path}"...`
+          );
+          const qRes = await batchMoveFiles({
+            ...apiCommon,
+            ids: verifiedQuarantine.map((f) => f.id),
+            targetParentId: qFolder.id,
+            chunkSize,
+            async onChunkSuccess(_chunk, confirmedQSoFar) {
+              confirmedReceiptIds = [...movedIds, ...confirmedQSoFar];
+              await persistProgressiveReceipt("in_progress");
+            },
+            onProgress({ processed, total, chunkIndex, chunkCount }) {
+              setStatusMsg(
+                `Merging: quarantined ${processed}/${total} shared duplicate(s) (chunk ${chunkIndex}/${chunkCount})...`
+              );
+            },
+          });
+
+          quarantinedIds = qRes.movedIds.slice();
+          confirmedReceiptIds = [...movedIds, ...quarantinedIds];
+
+          const qMovedSet = new Set(quarantinedIds);
+          await recordLocationUpdates(
+            verifiedQuarantine.filter((f) => qMovedSet.has(f.id)),
+            qFolder.id,
+            `/${qFolder.name}`
+          );
+
+          if (qRes.cancelled) {
+            const r = await persistProgressiveReceipt("partial_cancelled");
+            if (r && typeof onReceiptDownload === "function") onReceiptDownload(r);
+            return {
+              status: "cancelled",
+              reason: `Folder merge cancelled during quarantine (${movedIds.length} moved, ${quarantinedIds.length}/${verifiedQuarantine.length} quarantined).`,
+              livePlan,
+              movedIds,
+              quarantinedIds,
+              unverifiedQuarantineIds,
+              conflicts: livePlan.conflicts,
+              locationUpdates,
+              receipt: r,
+              trashedSourceFolder: false,
+              quarantineFolderId: activeQuarantineId,
+            };
+          }
+        } catch (err) {
+          const errMoved = Array.isArray(err && err.movedIds) ? err.movedIds.slice() : [];
+          quarantinedIds = errMoved;
+          confirmedReceiptIds = [...movedIds, ...quarantinedIds];
+          const isNetworkMidFlight =
+            (!err || !err.status || err.status === 0) && err?.name !== "AbortError";
+          const uncertainIds =
+            isNetworkMidFlight && Array.isArray(err.failedChunkIds) ? err.failedChunkIds : [];
+          if (qFolder && quarantinedIds.length > 0) {
+            const qMovedSet = new Set(quarantinedIds);
+            await recordLocationUpdates(
+              verifiedQuarantine.filter((f) => qMovedSet.has(f.id)),
+              qFolder.id,
+              `/${qFolder.name}`
+            );
+          }
+          const r = await persistProgressiveReceipt("partial_error", uncertainIds);
+          if (r && typeof onReceiptDownload === "function") onReceiptDownload(r);
+          return {
+            status: "error",
+            reason: `Folder merge failed during Quarantine (${movedIds.length} moved, ${quarantinedIds.length} quarantined): ${err && err.message ? err.message : String(err)}`,
+            livePlan,
+            movedIds,
+            quarantinedIds,
+            unverifiedQuarantineIds,
+            conflicts: livePlan.conflicts,
+            locationUpdates,
+            receipt: r,
+            trashedSourceFolder: false,
+            quarantineFolderId: activeQuarantineId,
+          };
+        }
+      }
+    }
+
+    // Finalize progressive Undo receipt
+    const finalReceiptStatus = unverifiedQuarantineIds.length > 0 ? "partial_error" : "completed";
+    latestSavedReceipt = await persistProgressiveReceipt(finalReceiptStatus);
+    if (latestSavedReceipt && typeof onReceiptDownload === "function") {
+      onReceiptDownload(latestSavedReceipt);
+    }
+
+    // Step e: Trash source folder ONLY if toggle is ON AND isFolderLiveEmpty returns true
+    let trashedSourceFolder = false;
+    if (trashEmptyFolders) {
+      const trashGuard = validateTrashFolderTarget(livePlan.sourceFolder, {
+        protectedFolders,
+        quarantineFolderId: activeQuarantineId,
+        quarantineFolderName,
+      });
+      if (trashGuard.ok) {
+        setStatusMsg(`Checking if source folder "${livePlan.sourceFolder.path}" is now empty...`);
+        const isEmpty = await isFolderLiveEmpty({
+          ...apiCommon,
+          folderId: livePlan.sourceFolder.parentId,
+        });
+        if (isEmpty) {
+          try {
+            setStatusMsg(`Trashing verified empty source folder "${livePlan.sourceFolder.path}"...`);
+            const trashRes = await batchTrashFiles({
+              ...apiCommon,
+              ids: [livePlan.sourceFolder.parentId],
+            });
+            trashedSourceFolder = trashRes.trashedIds.includes(livePlan.sourceFolder.parentId);
+          } catch {
+            trashedSourceFolder = false;
+          }
+        }
+      }
+    }
+
+    return {
+      status: "completed",
+      reason: "",
+      livePlan,
+      movedIds,
+      quarantinedIds,
+      unverifiedQuarantineIds,
+      conflicts: livePlan.conflicts,
+      locationUpdates,
+      receipt: latestSavedReceipt,
+      trashedSourceFolder,
+      quarantineFolderId: activeQuarantineId,
+    };
+  }
+
   function initApp() {
     if (typeof window === "undefined" || typeof document === "undefined") return null;
 
@@ -8116,6 +9428,7 @@
     const filterState = {
       tier: "all",
       preset: "balanced",
+      folderSensitivity: "preset",
       dhashThreshold: null,
       visualDurationGuard: true,
       keyword: "",
@@ -8200,6 +9513,7 @@
     function runDetectionAndPruneSelection() {
       rawDetectionResult = detectDuplicateGroups(cachedFiles, {
         preset: filterState.preset,
+        folderSensitivity: filterState.folderSensitivity,
         dhashThreshold: filterState.dhashThreshold,
         visualDurationGuard: filterState.visualDurationGuard,
         quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
@@ -8630,6 +9944,117 @@
       }
     }
 
+    async function executeFolderMerge(
+      ui,
+      folderGroup,
+      direction,
+      confirmedPlan,
+      { trashEmptyFolders = false } = {}
+    ) {
+      if (activeActionController) return;
+      const isBtoA = direction === "B_TO_A";
+      const sourceFolder = isBtoA ? folderGroup && folderGroup.folderB : folderGroup && folderGroup.folderA;
+      const targetFolder = isBtoA ? folderGroup && folderGroup.folderA : folderGroup && folderGroup.folderB;
+
+      activeActionController = createActionController();
+      ui.setActionRunning(true);
+      ui.hideAuthPause();
+
+      let finalStatus = "";
+      let staleLivePlan = null;
+
+      try {
+        const res = await executeFolderMergeLive({
+          apiBase,
+          sourceFolder,
+          targetFolder,
+          confirmedPlan,
+          quarantineFolderId,
+          quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+          protectedFolders,
+          trashEmptyFolders: Boolean(trashEmptyFolders),
+          cacheDb,
+          controller: activeActionController,
+          onStatus: (msg) => ui.setStatus(msg),
+          onRetry({ attempt, maxRetries, delayMs, status }) {
+            ui.setStatus(
+              `Folder merge rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+            );
+          },
+          onAuthPause({ message }) {
+            ui.showAuthPause(message);
+            ui.setStatus("Folder merge paused: waiting for refreshed PikPak session/captcha.");
+          },
+          onReceiptDownload(receipt) {
+            triggerJsonDownload(`${receipt.receiptId}.json`, receipt);
+          },
+        });
+
+        if (res.quarantineFolderId) {
+          quarantineFolderId = res.quarantineFolderId;
+        }
+
+        if (Array.isArray(res.locationUpdates) && res.locationUpdates.length > 0) {
+          applyLocationUpdatesInMemory(res.locationUpdates);
+          for (const u of res.locationUpdates) {
+            selection.setSelected(u.id, false);
+          }
+        }
+
+        ui.hideAuthPause();
+
+        if (res.status === "stale_plan") {
+          staleLivePlan = res.livePlan;
+          finalStatus = res.reason;
+        } else if (res.status === "completed") {
+          const parts = [
+            `Merged "${res.livePlan.sourceFolder.path}" -> "${res.livePlan.targetFolder.path}":`,
+            `${res.movedIds.length} moved`,
+            `${res.quarantinedIds.length} quarantined`,
+          ];
+          if (res.conflicts.length > 0) {
+            parts.push(`${res.conflicts.length} conflict(s) left in source`);
+          }
+          if (res.unverifiedQuarantineIds.length > 0) {
+            parts.push(`${res.unverifiedQuarantineIds.length} unverified duplicate(s) skipped`);
+          }
+          if (res.trashedSourceFolder) {
+            parts.push("empty source folder trashed");
+          }
+          finalStatus = `${parts.join(", ")}.`;
+        } else {
+          finalStatus = res.reason || `Folder merge finished with status: ${res.status}.`;
+        }
+        ui.setStatus(finalStatus);
+      } catch (err) {
+        finalStatus = `Folder merge failed: ${err && err.message ? err.message : String(err)}`;
+        ui.setStatus(finalStatus);
+      } finally {
+        activeActionController = null;
+        ui.setActionRunning(false);
+        try {
+          latestReceipt = await cacheDb.getLatestReceipt();
+        } catch (_err) {
+          // Keep previous receipt if meta read fails
+        }
+        await recomputeFromMemory(ui, { statusMessage: finalStatus });
+      }
+
+      if (staleLivePlan) {
+        ui.openConfirmModal({
+          mode: "merge-folders",
+          plan: staleLivePlan,
+          trashEmptyFolders: Boolean(trashEmptyFolders),
+          staleWarning:
+            "Live folder contents changed since your previous preview. Please review the updated counts below and confirm again.",
+          onConfirm: () =>
+            executeFolderMerge(ui, folderGroup, direction, staleLivePlan, {
+              trashEmptyFolders: Boolean(trashEmptyFolders),
+            }),
+        });
+      }
+    }
+
     async function executeUndoMove(ui) {
       if (!latestReceipt || !Array.isArray(latestReceipt.items) || latestReceipt.items.length === 0) {
         ui.setStatus("No move receipt available to undo.");
@@ -8691,7 +10116,10 @@
         if (res.cancelled) {
           finalStatus = `Undo cancelled after restoring ${restoredIds.length}/${receiptToUndo.items.length} files.`;
         } else if (Array.isArray(res.failedGroups) && res.failedGroups.length > 0) {
-          finalStatus = `Undo restored ${restoredIds.length} files; ${res.failedIds.length} file(s) stayed in quarantine because ${res.failedGroups.length} original folder(s) were deleted (HTTP 404).`;
+          finalStatus =
+            restoredIds.length > 0
+              ? `Undo restored ${restoredIds.length} file(s); ${res.failedIds.length} file(s) could not be restored because ${res.failedGroups.length} original folder(s) were trashed/deleted (HTTP 404). Receipt preserved.`
+              : `Undo could not restore ${res.failedIds.length} file(s) because ${res.failedGroups.length} original folder(s) were trashed/deleted (HTTP 404). Receipt preserved — restore the folder from PikPak Trash and retry Undo.`;
         } else {
           finalStatus = `Undo complete: restored ${restoredIds.length} files to their original folders.`;
         }
@@ -8906,6 +10334,7 @@
       onFilterChange(next) {
         const detectionChanged =
           next.preset !== filterState.preset ||
+          next.folderSensitivity !== filterState.folderSensitivity ||
           next.dhashThreshold !== filterState.dhashThreshold ||
           next.visualDurationGuard !== filterState.visualDurationGuard;
         Object.assign(filterState, next);
@@ -9039,6 +10468,42 @@
           sharedFiles,
           side: normSide,
           onConfirm: () => executeTrashFolder(ui, folderGroup, normSide),
+        });
+      },
+      onRequestMergeFolders(folderGroup, direction = "B_TO_A", { trashEmptyFolders = false } = {}) {
+        if (activeActionController) return;
+        const normDir = direction === "A_TO_B" ? "A_TO_B" : "B_TO_A";
+        const sourceFolder =
+          normDir === "B_TO_A"
+            ? folderGroup && folderGroup.folderB
+            : folderGroup && folderGroup.folderA;
+        const targetFolder =
+          normDir === "B_TO_A"
+            ? folderGroup && folderGroup.folderA
+            : folderGroup && folderGroup.folderB;
+
+        const plan = buildFolderMergePlan({
+          sourceFolder,
+          targetFolder,
+          files: cachedFiles,
+          protectedFolders,
+          quarantineFolderId,
+          quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+        });
+
+        if (!plan.ok) {
+          ui.setStatus(plan.reason);
+          return;
+        }
+
+        ui.openConfirmModal({
+          mode: "merge-folders",
+          plan,
+          trashEmptyFolders: Boolean(trashEmptyFolders),
+          onConfirm: () =>
+            executeFolderMerge(ui, folderGroup, normDir, plan, {
+              trashEmptyFolders: Boolean(trashEmptyFolders),
+            }),
         });
       },
       async onAddProtectedFolder(rawPath) {

@@ -9,6 +9,7 @@ import {
   extractItemFolderPath,
   normalizeFolderPath,
   normalizeProtectedFolderPrefix,
+  validateFolderMergeTargets,
 } from "./dedupe-folders.js";
 import { DHASH_PRESET_THRESHOLDS, DHASH_MAX_THRESHOLD } from "./dedupe-dhash.js";
 import { KEEP_ONE_RULES } from "./selection.js";
@@ -692,8 +693,10 @@ const SHADOW_STYLES = `
   display: flex;
 }
 .ppd-confirm-dialog {
-  width: 480px;
+  width: 540px;
   max-width: 100%;
+  max-height: 88vh;
+  overflow-y: auto;
   background: #161b22;
   border: 1px solid #30363d;
   border-radius: 10px;
@@ -702,6 +705,63 @@ const SHADOW_STYLES = `
   flex-direction: column;
   gap: 12px;
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.7);
+}
+.ppd-confirm-preview {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  background: #0d1117;
+  border: 1px solid #21262d;
+  border-radius: 6px;
+  padding: 10px;
+  font-size: 12px;
+}
+.ppd-confirm-preview.visible {
+  display: flex;
+}
+.ppd-confirm-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: #e6edf3;
+  word-break: break-all;
+}
+.ppd-confirm-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ppd-confirm-file-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ppd-confirm-file-list {
+  max-height: 110px;
+  overflow-y: auto;
+  background: #161b22;
+  border: 1px solid #21262d;
+  border-radius: 5px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #c9d1d9;
+}
+.ppd-folder-sensitivity-bar {
+  background: #0d1117;
+  border: 1px solid #21262d;
+  border-radius: 6px;
+  padding: 8px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ppd-folder-sensitivity-bar.collapsed {
+  display: none;
 }
 .ppd-confirm-title {
   margin: 0;
@@ -1011,6 +1071,7 @@ export function createShadowUI({
   onRestoreAllDismissed = () => {},
   onSelectFolderOverlap = () => {},
   onRequestTrashFolder = () => {},
+  onRequestMergeFolders = () => {},
   onPageChange = () => {},
 } = {}) {
   const host = doc.createElement("div");
@@ -1248,6 +1309,7 @@ export function createShadowUI({
     onFilterChange({
       tier: activeTier,
       preset: presetSelect.value,
+      folderSensitivity: folderSensitivitySelect.value,
       dhashThreshold: customDhashThreshold,
       visualDurationGuard: durationGuardCheckbox.checked,
       keyword: keywordInput.value,
@@ -1256,6 +1318,34 @@ export function createShadowUI({
       sortBy: sortSelect.value,
     });
   }
+
+  const folderSensitivitySelect = createEl(
+    doc,
+    "select",
+    {
+      className: "ppd-select",
+      onChange: emitFilterState,
+    },
+    [
+      createEl(doc, "option", { value: "preset", textContent: "Preset (default)" }),
+      createEl(doc, "option", { value: "partial", textContent: "Partial (>=25%, >=3 shared)" }),
+    ]
+  );
+  folderSensitivitySelect.value = "preset";
+
+  const folderSensitivityBar = createEl(
+    doc,
+    "div",
+    { className: "ppd-folder-sensitivity-bar collapsed" },
+    [
+      createEl(doc, "span", {
+        className: "ppd-label",
+        textContent:
+          "Folder Overlap Sensitivity (applies to Folders tab only; leaves global file preset unchanged):",
+      }),
+      folderSensitivitySelect,
+    ]
+  );
 
   const tierTabs = {};
   const tierDefs = [
@@ -1281,6 +1371,7 @@ export function createShadowUI({
           for (const key of Object.keys(tierTabs)) {
             tierTabs[key].classList.toggle("active", key === activeTier);
           }
+          folderSensitivityBar.classList.toggle("collapsed", activeTier !== "folders");
           emitFilterState();
         },
       });
@@ -1635,6 +1726,7 @@ export function createShadowUI({
   // Confirmation Modal inside Shadow DOM
   const confirmTitle = createEl(doc, "h3", { className: "ppd-confirm-title", textContent: "" });
   const confirmSummary = createEl(doc, "div", { className: "ppd-confirm-summary", textContent: "" });
+  const confirmPreviewBox = createEl(doc, "div", { className: "ppd-confirm-preview" });
   const confirmNote = createEl(doc, "div", { className: "ppd-confirm-note", textContent: "" });
   const confirmLockAlert = createEl(doc, "div", { className: "ppd-lock-alert", textContent: "" });
   let confirmCallback = null;
@@ -1661,17 +1753,46 @@ export function createShadowUI({
     createEl(doc, "div", { className: "ppd-confirm-dialog" }, [
       confirmTitle,
       confirmSummary,
+      confirmPreviewBox,
       confirmNote,
       confirmLockAlert,
       createEl(doc, "div", { className: "ppd-row" }, [confirmCancelBtn, confirmProceedBtn]),
     ]),
   ]);
 
+  function clearConfirmPreview() {
+    while (confirmPreviewBox.firstChild) {
+      confirmPreviewBox.removeChild(confirmPreviewBox.firstChild);
+    }
+    confirmPreviewBox.classList.remove("visible");
+  }
+
+  function renderMergePreviewSection(titleText, files) {
+    if (!Array.isArray(files) || files.length === 0) return null;
+    const listEl = createEl(
+      doc,
+      "div",
+      { className: "ppd-confirm-file-list" },
+      files.map((f) =>
+        createEl(doc, "div", {
+          textContent: `${f.name || f.id} (${formatByteSize(f.size || 0)})`,
+        })
+      )
+    );
+    return createEl(doc, "div", { className: "ppd-confirm-file-section" }, [
+      createEl(doc, "span", { className: "ppd-label", textContent: titleText }),
+      listEl,
+    ]);
+  }
+
   function openConfirmModal({
     mode = "default",
     folder = null,
     sharedFiles = [],
     side = "B",
+    plan = null,
+    trashEmptyFolders = false,
+    staleWarning = "",
     title = "",
     summary = "",
     extraNote = "",
@@ -1681,11 +1802,14 @@ export function createShadowUI({
     lockMessage = "",
     onConfirm = null,
   }) {
+    clearConfirmPreview();
+
     let resolvedTitle = title;
     let resolvedSummary = summary;
     let resolvedNote = extraNote || "";
     let resolvedProceedLabel = proceedLabel || "Confirm";
     let resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
+    let resolvedBlocked = Boolean(lockBlocked);
 
     if (mode === "trash-folder" && folder) {
       const sideLabel = side === "A" ? "Folder A" : "Folder B";
@@ -1706,6 +1830,74 @@ export function createShadowUI({
           : `Note: Any subfolders inside "${folderPath}" will also move to PikPak Trash (recoverable from PikPak Trash).`);
       resolvedProceedLabel = proceedLabel || `Trash ${sideLabel}`;
       resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
+    } else if (mode === "merge-folders" && plan) {
+      const moveCount = Array.isArray(plan.toMove) ? plan.toMove.length : 0;
+      const quarCount = Array.isArray(plan.toQuarantine) ? plan.toQuarantine.length : 0;
+      const conflictCount = Array.isArray(plan.conflicts) ? plan.conflicts.length : 0;
+      const srcPath = (plan.sourceFolder && plan.sourceFolder.path) || "/";
+      const tgtPath = (plan.targetFolder && plan.targetFolder.path) || "/";
+
+      resolvedTitle = title || (staleWarning ? "Reconfirm Updated Folder Merge" : "Confirm Folder Merge");
+      resolvedSummary =
+        summary ||
+        "Live-verified merge of direct child files only. Subfolders are never moved or trashed, and 1-Click Undo restores both moved and quarantined files back to the source folder.";
+
+      confirmPreviewBox.appendChild(
+        createEl(doc, "div", { className: "ppd-confirm-paths" }, [
+          createEl(doc, "div", { textContent: `Source: ${srcPath}` }),
+          createEl(doc, "div", { textContent: `Target: ${tgtPath}` }),
+        ])
+      );
+      confirmPreviewBox.appendChild(
+        createEl(doc, "div", { className: "ppd-confirm-counts" }, [
+          createEl(doc, "span", {
+            className: "ppd-badge ppd-badge-recoverable",
+            textContent: `Move to target: ${moveCount} (${formatByteSize(plan.totalMoveBytes || 0)})`,
+          }),
+          createEl(doc, "span", {
+            className: "ppd-badge",
+            textContent: `Quarantine shared: ${quarCount} (${formatByteSize(plan.totalQuarantineBytes || 0)})`,
+          }),
+          createEl(doc, "span", {
+            className: "ppd-badge",
+            textContent: `Conflicts (left in source): ${conflictCount}`,
+          }),
+        ])
+      );
+
+      const moveSec = renderMergePreviewSection(`Files to Move to Target (${moveCount})`, plan.toMove);
+      const quarSec = renderMergePreviewSection(
+        `Shared Duplicates to Quarantine (${quarCount})`,
+        plan.toQuarantine
+      );
+      const confSec = renderMergePreviewSection(
+        `Filename Conflicts — Left Untouched in Source (${conflictCount})`,
+        plan.conflicts
+      );
+      if (moveSec) confirmPreviewBox.appendChild(moveSec);
+      if (quarSec) confirmPreviewBox.appendChild(quarSec);
+      if (confSec) confirmPreviewBox.appendChild(confSec);
+      confirmPreviewBox.classList.add("visible");
+
+      const notes = [];
+      if (staleWarning) notes.push(staleWarning);
+      if (conflictCount > 0) {
+        notes.push(
+          `${conflictCount} filename conflict(s) with different content will be left untouched in "${srcPath}" (never overwritten or auto-renamed).`
+        );
+      }
+      if (trashEmptyFolders) {
+        notes.push(
+          `Empty-folder cleanup is ON: "${srcPath}" will be moved to PikPak Trash only if live-verified completely empty after merge.`
+        );
+      }
+      if (moveCount === 0 && quarCount === 0) {
+        notes.push("No direct child files to move or quarantine.");
+        resolvedBlocked = true;
+      }
+      resolvedNote = extraNote || notes.join(" ");
+      resolvedProceedLabel = proceedLabel || `Merge (${moveCount} Move, ${quarCount} Quarantine)`;
+      resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-primary";
     }
 
     confirmTitle.textContent = resolvedTitle;
@@ -1714,15 +1906,16 @@ export function createShadowUI({
     confirmNote.classList.toggle("visible", Boolean(resolvedNote));
     confirmProceedBtn.textContent = resolvedProceedLabel;
     confirmProceedBtn.className = resolvedProceedClass;
-    confirmProceedBtn.disabled = Boolean(lockBlocked);
+    confirmProceedBtn.disabled = resolvedBlocked;
     confirmLockAlert.textContent = lockMessage;
-    confirmLockAlert.classList.toggle("visible", Boolean(lockBlocked && lockMessage));
-    confirmCallback = lockBlocked ? null : onConfirm;
+    confirmLockAlert.classList.toggle("visible", Boolean(resolvedBlocked && lockMessage));
+    confirmCallback = resolvedBlocked ? null : onConfirm;
     confirmOverlay.classList.add("open");
   }
 
   function closeConfirmModal() {
     confirmOverlay.classList.remove("open");
+    clearConfirmPreview();
     confirmCallback = null;
   }
 
@@ -1923,7 +2116,7 @@ export function createShadowUI({
   const modal = createEl(doc, "div", { className: "ppd-modal" }, [
     createEl(doc, "div", { className: "ppd-header" }, [
       createEl(doc, "div", { className: "ppd-title-wrap" }, [
-        createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.1" }),
+        createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.2" }),
         cachedBadge,
         recoverableBadge,
         selectedBadge,
@@ -1989,6 +2182,7 @@ export function createShadowUI({
         ]),
         protectedPanel,
         dismissedPanel,
+        folderSensitivityBar,
         dhashBar,
       ]),
       groupsContainer,
@@ -2447,7 +2641,53 @@ export function createShadowUI({
       onClick: () => onRequestTrashFolder(fg, "B"),
     });
 
-    const actionButtons = [selectABtn, selectBBtn, trashABtn, trashBBtn];
+    const mergeBtoAGuard = validateFolderMergeTargets(fg.folderB, fg.folderA, {
+      protectedFolders,
+      quarantineFolderId,
+      quarantineFolderName,
+    });
+    const mergeAtoBGuard = validateFolderMergeTargets(fg.folderA, fg.folderB, {
+      protectedFolders,
+      quarantineFolderId,
+      quarantineFolderName,
+    });
+
+    const mergeBtoABtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-primary ppd-btn-sm",
+      type: "button",
+      textContent: "Merge B -> A",
+      disabled: !mergeBtoAGuard.ok,
+      title: mergeBtoAGuard.ok
+        ? `Move unique direct files from ${fg.folderB.path} to ${fg.folderA.path} and quarantine shared duplicates`
+        : mergeBtoAGuard.reason,
+      onClick: () =>
+        onRequestMergeFolders(fg, "B_TO_A", {
+          trashEmptyFolders: Boolean(trashEmptyFoldersCheckbox.checked),
+        }),
+    });
+
+    const mergeAtoBBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-primary ppd-btn-sm",
+      type: "button",
+      textContent: "Merge A -> B",
+      disabled: !mergeAtoBGuard.ok,
+      title: mergeAtoBGuard.ok
+        ? `Move unique direct files from ${fg.folderA.path} to ${fg.folderB.path} and quarantine shared duplicates`
+        : mergeAtoBGuard.reason,
+      onClick: () =>
+        onRequestMergeFolders(fg, "A_TO_B", {
+          trashEmptyFolders: Boolean(trashEmptyFoldersCheckbox.checked),
+        }),
+    });
+
+    const actionButtons = [
+      mergeBtoABtn,
+      mergeAtoBBtn,
+      selectABtn,
+      selectBBtn,
+      trashABtn,
+      trashBBtn,
+    ];
     if (!protA && fg.folderA.path && fg.folderA.path !== "/") {
       actionButtons.push(
         createEl(doc, "button", {

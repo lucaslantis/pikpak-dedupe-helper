@@ -1353,7 +1353,7 @@ export async function undoMoveReceipt(options = {}) {
           parentId: group.parentId,
           status: 404,
           ids: groupFailed,
-          message: err.message || "Original folder not found (HTTP 404)",
+          message: err.message || "Original folder not found or trashed (HTTP 404)",
         });
         continue;
       }
@@ -1641,5 +1641,148 @@ export async function findEmptyFolderIds(options = {}) {
     checkedCount: emptyIds.length + nonEmptyIds.length,
     total: uniqueIds.length,
     cancelled,
+  };
+}
+
+/**
+ * Paginated direct-child live lister for a single folder:
+ * 1) Lists all `trashed: false` + `PHASE_TYPE_COMPLETE` direct child files with full pagination.
+ * 2) Runs a separate `trashed: false` (without phase filter) paginated check for subfolders
+ *    and any non-trashed items (including pending downloads).
+ */
+export async function listFolderChildrenLive(options = {}) {
+  const {
+    apiBase,
+    folderId,
+    folderPath = "",
+    fetchFn,
+    getLocalStorage,
+    getSessionStorage,
+    maxRetries,
+    maxAuthRetries,
+    baseBackoffMs,
+    maxBackoffMs,
+    sleepFn,
+    controller,
+    onRetry,
+    onAuthPause,
+  } = options;
+
+  const cleanBase = typeof apiBase === "string" ? apiBase.trim().replace(/\/+$/, "") : "";
+  if (!ALLOWED_API_BASES.has(cleanBase)) {
+    throw new Error("listFolderChildrenLive requires an allowlisted PikPak apiBase");
+  }
+  const cleanId = typeof folderId === "string" ? folderId.trim() : "";
+  if (!cleanId) {
+    throw new Error("listFolderChildrenLive requires a non-empty folderId");
+  }
+
+  const files = [];
+  const seenFileIds = new Set();
+  const seenFileTokens = new Set();
+  let pageToken = "";
+
+  while (true) {
+    const url = buildListFilesUrl(cleanBase, cleanId, pageToken);
+    const data = await requestPikPakJsonWithRecovery({
+      apiBase: cleanBase,
+      url,
+      method: "GET",
+      expectedStatus: 200,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      maxAuthRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+    });
+
+    const items = Array.isArray(data && data.files) ? data.files : [];
+    for (const item of items) {
+      if (!item || typeof item !== "object" || !item.id) continue;
+      if (item.trashed === true) continue;
+      if (item.kind === "drive#folder") continue;
+      const id = String(item.id).trim();
+      if (!id || seenFileIds.has(id)) continue;
+      seenFileIds.add(id);
+      const norm = normalizeFileRecord(item, folderPath);
+      if (!norm.parent_id) norm.parent_id = cleanId;
+      files.push(norm);
+    }
+
+    const nextToken = typeof data?.next_page_token === "string" ? data.next_page_token : "";
+    if (!nextToken || seenFileTokens.has(nextToken)) break;
+    seenFileTokens.add(nextToken);
+    pageToken = nextToken;
+  }
+
+  // Separate check for subfolders and all non-trashed items (omits phase=PHASE_TYPE_COMPLETE)
+  const subfolders = [];
+  const seenSubfolderIds = new Set();
+  const seenNonTrashedIds = new Set();
+  const seenAllTokens = new Set();
+  let allToken = "";
+
+  while (true) {
+    const params = new URLSearchParams();
+    params.set("parent_id", cleanId);
+    params.set("limit", "100");
+    params.set("filters", LIVE_EMPTY_FOLDER_FILTERS_JSON);
+    if (allToken) {
+      params.set("page_token", allToken);
+    }
+    const url = `${cleanBase}/drive/v1/files?${params.toString()}`;
+    const data = await requestPikPakJsonWithRecovery({
+      apiBase: cleanBase,
+      url,
+      method: "GET",
+      expectedStatus: 200,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      maxAuthRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller,
+      onRetry,
+      onAuthPause,
+    });
+
+    const items = Array.isArray(data && data.files) ? data.files : [];
+    for (const item of items) {
+      if (!item || typeof item !== "object" || !item.id) continue;
+      if (item.trashed === true) continue;
+      const id = String(item.id).trim();
+      if (!id) continue;
+      seenNonTrashedIds.add(id);
+      if (item.kind === "drive#folder" && !seenSubfolderIds.has(id)) {
+        seenSubfolderIds.add(id);
+        subfolders.push({
+          id,
+          parent_id: typeof item.parent_id === "string" && item.parent_id ? item.parent_id : cleanId,
+          name: typeof item.name === "string" ? item.name : "",
+        });
+      }
+    }
+
+    const nextToken = typeof data?.next_page_token === "string" ? data.next_page_token : "";
+    if (!nextToken || seenAllTokens.has(nextToken)) break;
+    seenAllTokens.add(nextToken);
+    allToken = nextToken;
+  }
+
+  return {
+    folderId: cleanId,
+    files,
+    subfolders,
+    hasSubfolders: subfolders.length > 0,
+    nonTrashedCount: seenNonTrashedIds.size,
   };
 }

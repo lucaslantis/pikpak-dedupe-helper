@@ -1,4 +1,4 @@
-# PikPak Smart Video Deduplicator (`v2.1.0`) — User Manual
+# PikPak Smart Video Deduplicator (`v2.2.0`) — User Manual
 
 A quick, practical guide to installing, scanning, reviewing, and safely cleaning duplicate videos on PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`).
 
@@ -12,7 +12,7 @@ A quick, practical guide to installing, scanning, reviewing, and safely cleaning
    - https://raw.githubusercontent.com/lucaslantis/pikpak-dedupe-helper/main/dist/pikpak-dedupe-helper.user.js
 4. Click **Install** in the Tampermonkey prompt. *(Fallback: open Tampermonkey Dashboard → **Create a new script**, paste `dist/pikpak-dedupe-helper.user.js`, and press `Ctrl+S`.)*
 5. Sign in to `https://mypikpak.com`, `https://mypikpak.net`, or `https://pikpak.me`.
-6. Click the floating **PikPak Dedupe** button in the bottom-right corner to open **PikPak Smart Dedupe v2.1**.
+6. Click the floating **PikPak Dedupe** button in the bottom-right corner to open **PikPak Smart Dedupe v2.2**.
 
 > **Note:** On first visual thumbnail scan, Tampermonkey may ask permission for `@connect *` so the script can read PikPak thumbnail CDN images anonymously (zero auth headers sent).
 
@@ -51,7 +51,7 @@ Exact matches (**Exact T1**) are collapsed to a single representative before fuz
 | **Visual (dHash)** | Compares 64-bit `9×8` thumbnail perceptual hashes after you click **Hash Video Thumbnails**. | Anchor-only Hamming clustering, blank-frame rejection, incremental IndexedDB caching, and optional **Duration guard (±5s / 5%)**. Use **Max dHash Distance** slider to tune live. |
 | **Duration T3** | Matches videos with nearly identical duration plus size-ratio checks. | Bounded-span grouping (no transitive chaining across unrelated lengths). |
 | **Name T4** | Strips resolution/codec/noise tags and `(1)`/`copy` suffixes, then anchor-clusters names. | Episode/part sequence guard prevents `S01E01` from grouping with `S01E02`. |
-| **Folders** | Finds folder pairs sharing duplicate files using **Jaccard** (`\|A ∩ B\| / \|A ∪ B\|`) and **Containment** (`\|A ∩ B\| / min(\|A\|, \|B\|)`). | Requires ≥ 2 hashed files per folder; excludes `/_Duplicates_Review/` and parent/subfolder pairs. Offers **Select shared copies in Folder B (N)**. |
+| **Folders** | Finds folder pairs sharing duplicate files using **Jaccard** (`\|A ∩ B\| / \|A ∪ B\|`) and **Containment** (`\|A ∩ B\| / min(\|A\|, \|B\|)`). | Requires ≥ 2 hashed files per folder; excludes `/_Duplicates_Review/` and parent/subfolder pairs. Includes a **Folder Overlap Sensitivity** selector (`Preset (default)` / `Partial (>=25%, >=3 shared)`), live-verified **Merge B -> A** / **Merge A -> B**, **Select shared copies in Folder A / B**, and guarded **Trash Folder A / B**. |
 
 ### Presets: When to Use Each
 
@@ -97,6 +97,12 @@ Choose a rule from the dropdown before clicking **Auto-Select Exact (T1)** or **
 ### Hard All-Copies Lock
 
 - If *every* copy in any duplicate group is selected, the confirmation dialog blocks the action, highlights offending cards in red with **ALL COPIES SELECTED (BLOCKED)**, and disables the confirm button until at least one copy is unchecked.
+
+### Safe Folder Merge (`Merge B -> A` / `Merge A -> B`)
+
+- On the **Folders** tab, switch **Folder Overlap Sensitivity** to **Partial (>=25%, >=3 shared)** to surface partially overlapping series folders (e.g., Episodes 1–20 vs. Episodes 10–30) without changing your global file preset.
+- Click **Merge B -> A** or **Merge A -> B** to preview direct child files classified into **Move to target** (unique files, including unhashed files/subtitles), **Quarantine shared** (exact `hash + size` duplicates), and **Conflicts** (same filename case-insensitively with different content — always left untouched in source, never overwritten or renamed). Subfolders are never moved or trashed.
+- Before moving anything, the script re-lists both folders live and aborts for reconfirmation if folder contents changed. Unique files are moved and live-verified in target before any duplicates are quarantined, and both steps share a single **1-Click Undo Move** receipt. If **Trash empty folders after Delete** is checked, the source folder is trashed only when live-verified completely empty (0 files and 0 subfolders).
 
 ### Quarantine vs. Move to Trash (Plus Quick Preview)
 

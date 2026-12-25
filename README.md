@@ -1,13 +1,13 @@
-# PikPak Smart Video Deduplicator (`v2.0.0`)
+# PikPak Smart Video Deduplicator (`v2.2.0`)
 
-A Tampermonkey userscript for PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`) that scans your drive into a local IndexedDB cache, detects duplicate videos across **4 matching tiers + Folder-Level Overlap**, protects whitelisted folders, previews videos inline, and safely cleans up confirmed duplicates via **Quarantine + 1-Click Undo** or **Move to Trash**.
+A Tampermonkey userscript for PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`) that scans your drive into a local IndexedDB cache, detects duplicate videos across **4 matching tiers + Folder-Level Overlap**, protects whitelisted folders, previews videos inline, and safely cleans up confirmed duplicates via **Folder Merge**, **Quarantine + 1-Click Undo**, or **Move to Trash**.
 
-> **Install target (v2.0.0)**: [`dist/pikpak-dedupe-helper.user.js`](dist/pikpak-dedupe-helper.user.js)  
+> **Install target (v2.2.0)**: [`dist/pikpak-dedupe-helper.user.js`](dist/pikpak-dedupe-helper.user.js)  
 > *(The legacy v1 script remains preserved untouched at `pikpak-dedupe-helper.user.js`.)*
 
 ---
 
-## Install (`v2.0.0`)
+## Install (`v2.2.0`)
 
 1. Install the **Tampermonkey** browser extension.
 2. Open Tampermonkey Dashboard → **Create a new script**.
@@ -25,7 +25,7 @@ The deduplication engine runs locally on your cached IndexedDB file index (with 
 2. **Tier 2 — Visual Thumbnail dHash (`Visual (dHash)`)**: On-demand 64-bit `9×8` perceptual difference hashing over video thumbnails (concurrency capped at 3, cached incrementally in IndexedDB). Uses anchor-only Hamming distance clustering (Strict `≤ 4`, Balanced `≤ 7`, Loose `≤ 10`, or custom slider) with a duration proximity guard (`±5s` or `5%`) and blank-frame rejection.
 3. **Tier 3 — Duration (`Duration T3`)**: Bounded-span video duration matching (`±1s` / `±2s` / `±3s`) without transitive chaining, plus size-ratio sanity checks.
 4. **Tier 4 — Normalized Name (`Name T4`)**: Strips resolution/codec/Telegram tags and `(1)`/`copy` suffixes with anchor clustering and an episode/part sequence guard (so `S01E01` never groups with `S01E02`).
-5. **Folder-Level Overlap (`Folders` tab)**: Compares folders (with `≥ 2` hashed files, excluding `/_Duplicates_Review/` and parent/subfolder pairs) using **Jaccard similarity** (`|A ∩ B| / |A ∪ B|`) and **Containment ratio** (`|A ∩ B| / min(|A|, |B|)`). Presets match at Strict `≥ 90%`, Balanced `≥ 75%`, Loose `≥ 60%`, with a safe **Select shared copies in Folder B** action.
+5. **Folder-Level Overlap (`Folders` tab)**: Compares folders (with `≥ 2` hashed files, excluding `/_Duplicates_Review/` and parent/subfolder pairs) using **Jaccard similarity** (`|A ∩ B| / |A ∪ B|`) and **Containment ratio** (`|A ∩ B| / min(|A|, |B|)`). Presets match at Strict `≥ 90%`, Balanced `≥ 75%`, Loose `≥ 60%`, plus an opt-in **Partial (`≥ 25%` containment & `≥ 3` shared `hash + size` matches)** Folder Overlap Sensitivity mode on the **Folders** tab. Folder cards support **Merge B -> A** / **Merge A -> B** (live-verified direct-child merge that moves unique files to target, quarantines verified shared duplicates, leaves filename conflicts and subfolders untouched, and records everything in one **1-Click Undo** receipt), **Select shared copies in Folder A / B**, and guarded **Trash Folder A / B**.
 
 Large libraries (10,000+ files/groups) are automatically paginated into **40-group windows** with Prev/Next controls so the Shadow DOM stays fast and responsive, including on narrow/mobile screens (`≤ 720px`).
 

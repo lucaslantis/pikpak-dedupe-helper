@@ -627,6 +627,7 @@ export function detectDuplicateGroups(
     dhashThreshold = null,
     visualDurationGuard = true,
     folderOverlapThreshold = null,
+    folderSensitivity = "preset",
     protectedFolders = [],
     dismissedGroups = [],
   } = {}
@@ -923,6 +924,7 @@ export function detectDuplicateGroups(
   const rawFolderGroups = detectFolderDuplicates(validFiles, {
     preset: activePreset.id,
     threshold: folderOverlapThreshold,
+    folderSensitivity,
     quarantineFolderName,
     excludeParentIds,
   });

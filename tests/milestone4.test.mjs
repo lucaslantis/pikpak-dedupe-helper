@@ -7,12 +7,16 @@ import { fileURLToPath } from "node:url";
 
 import {
   FOLDER_OVERLAP_THRESHOLDS,
+  FOLDER_PARTIAL_MODE,
   normalizeFolderPath,
   normalizeProtectedFolderPrefix,
   normalizeProtectedFolders,
   isPathProtected,
   isAncestorOrDescendantFolder,
   detectFolderDuplicates,
+  validateFolderMergeTargets,
+  buildFolderMergePlan,
+  areFolderMergePlansEqual,
 } from "../src/dedupe-folders.js";
 import {
   detectDuplicateGroups,
@@ -41,12 +45,15 @@ import {
 import {
   isFolderLiveEmpty,
   findEmptyFolderIds,
+  listFolderChildrenLive,
   batchMoveFiles,
+  undoMoveReceipt,
 } from "../src/api.js";
 import {
   collectEmptyFolderCandidates,
   trashVerifiedEmptyFolders,
   validateTrashFolderTarget,
+  executeFolderMergeLive,
 } from "../src/main.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -350,12 +357,12 @@ test("sliceGroupWindow paginates 10,000+ groups cleanly with default pageSize 40
   assert.equal(emptyWin.hasNext, false);
 });
 
-test("final v2.1.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
+test("final v2.2.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
   const distPath = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
   assert.ok(fs.existsSync(distPath), "dist/pikpak-dedupe-helper.user.js must exist");
   const distSrc = fs.readFileSync(distPath, "utf8");
 
-  assert.match(distSrc, /^\/\/ @version\s+2\.1\.0$/m);
+  assert.match(distSrc, /^\/\/ @version\s+2\.2\.0$/m);
   assert.match(distSrc, /^\/\/ @grant\s+GM_xmlhttpRequest$/m);
   assert.match(distSrc, /^\/\/ @connect\s+\*$/m);
   assert.doesNotMatch(distSrc, /innerHTML/);
@@ -1632,4 +1639,534 @@ test("validateTrashFolderTarget rejects protected folders, root '/', empty paren
   assert.equal(validRes.ok, true);
   assert.equal(validRes.parentId, "p_favorites");
   assert.equal(validRes.path, "/Favorites");
+});
+
+function createMockPikPakDrive(initialFolders = {}) {
+  const apiBase = "https://api-drive.mypikpak.com";
+  const mockStorage = {
+    length: 1,
+    key: (i) => (i === 0 ? "credentials_merge" : null),
+    getItem: (k) =>
+      k === "credentials_merge"
+        ? JSON.stringify({ access_token: "tok_merge", token_type: "Bearer" })
+        : null,
+  };
+
+  // folderId -> Array<item>
+  const folders = new Map();
+  const trashedFolders = new Set();
+  for (const [fid, items] of Object.entries(initialFolders)) {
+    folders.set(
+      fid,
+      items.map((it) => ({ ...it }))
+    );
+  }
+  if (!folders.has("")) folders.set("", []);
+
+  const calls = [];
+  let quarantineId = "";
+  let failOnMoveChunk = null; // optional (ids, targetParentId) => status or Error
+  let dropOnVerifyIds = new Set();
+  let dropOnVerifyFolderId = "";
+
+  function findItemById(id) {
+    for (const [fid, list] of folders.entries()) {
+      const idx = list.findIndex((x) => x.id === id);
+      if (idx >= 0) return { folderId: fid, index: idx, item: list[idx] };
+    }
+    return null;
+  }
+
+  const fetchFn = async (url, init = {}) => {
+    const method = (init.method || "GET").toUpperCase();
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ url, method, body });
+
+    if (method === "GET" && url.includes("/drive/v1/files?")) {
+      const u = new URL(url);
+      const pid = u.searchParams.get("parent_id") || "";
+      const limit = Number(u.searchParams.get("limit") || "100");
+      const filters = JSON.parse(u.searchParams.get("filters") || "{}");
+      const pageToken = u.searchParams.get("page_token") || "";
+      const offset = pageToken ? Number(pageToken) : 0;
+
+      if (trashedFolders.has(pid)) {
+        return { status: 404, ok: false, json: async () => ({ error: "file_not_found" }) };
+      }
+
+      const rawList = (folders.get(pid) || []).filter((it) => it.trashed !== true);
+      const filtered =
+        filters.phase && filters.phase.eq === "PHASE_TYPE_COMPLETE"
+          ? rawList.filter(
+              (it) =>
+                it.kind !== "drive#folder" &&
+                !(pid === dropOnVerifyFolderId && dropOnVerifyIds.has(it.id))
+            )
+          : rawList;
+
+      const pageSize = Math.min(limit, 7); // force multi-page pagination in tests
+      const slice = filtered.slice(offset, offset + pageSize);
+      const nextToken = offset + pageSize < filtered.length ? String(offset + pageSize) : "";
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({ files: slice, next_page_token: nextToken }),
+      };
+    }
+
+    if (method === "POST" && url.endsWith("/drive/v1/files")) {
+      quarantineId = "q_folder_live";
+      if (!folders.has(quarantineId)) folders.set(quarantineId, []);
+      folders.get("").push({
+        id: quarantineId,
+        parent_id: "",
+        kind: "drive#folder",
+        name: body.name,
+        trashed: false,
+      });
+      return { status: 200, ok: true, json: async () => ({ id: quarantineId, name: body.name }) };
+    }
+
+    if (method === "POST" && url.endsWith("/drive/v1/files:batchMove")) {
+      const targetPid = body.to && typeof body.to.parent_id === "string" ? body.to.parent_id : "";
+      if (trashedFolders.has(targetPid)) {
+        return { status: 404, ok: false, json: async () => ({ error: "parent_not_found" }) };
+      }
+      if (typeof failOnMoveChunk === "function") {
+        const failRes = failOnMoveChunk(body.ids, targetPid);
+        if (failRes) {
+          return { status: failRes.status || 500, ok: false, json: async () => ({ error: "boom" }) };
+        }
+      }
+      if (!folders.has(targetPid)) folders.set(targetPid, []);
+      for (const id of body.ids) {
+        const found = findItemById(id);
+        if (found) {
+          found.item.parent_id = targetPid;
+          folders.get(found.folderId).splice(found.index, 1);
+          folders.get(targetPid).push(found.item);
+        }
+      }
+      return { status: 200, ok: true, json: async () => ({ ok: true }) };
+    }
+
+    if (method === "POST" && url.endsWith("/drive/v1/files:batchTrash")) {
+      for (const id of body.ids) {
+        if (folders.has(id)) {
+          trashedFolders.add(id);
+        } else {
+          const found = findItemById(id);
+          if (found) {
+            folders.get(found.folderId).splice(found.index, 1);
+          }
+        }
+      }
+      return { status: 200, ok: true, json: async () => ({ ok: true }) };
+    }
+
+    return { status: 404, ok: false, json: async () => ({ error: "not_found" }) };
+  };
+
+  return {
+    apiBase,
+    mockStorage,
+    folders,
+    trashedFolders,
+    calls,
+    fetchFn,
+    setFailOnMoveChunk(fn) {
+      failOnMoveChunk = fn;
+    },
+    setDropOnVerifyIds(ids, folderId = "p_a") {
+      dropOnVerifyIds = new Set(ids);
+      dropOnVerifyFolderId = folderId;
+    },
+  };
+}
+
+test("v2.2.0 Partial mode & Merge B->A: A=Ep1-20, B=Ep10-30 appears in Partial (not Loose), merging B->A leaves 30 episodes in A (10 moved, 11 quarantined)", async () => {
+  assert.deepEqual(FOLDER_PARTIAL_MODE, { minContainment: 0.25, minSharedCount: 3 });
+
+  const filesA = [];
+  for (let ep = 1; ep <= 20; ep += 1) {
+    filesA.push({
+      id: `a_ep${ep}`,
+      parent_id: "p_a",
+      path: `/ShowA/Ep${String(ep).padStart(2, "0")}.mp4`,
+      name: `Ep${String(ep).padStart(2, "0")}.mp4`,
+      size: 1000 + ep,
+      hash: `h_ep${ep}`,
+      kind: "drive#file",
+    });
+  }
+  const filesB = [];
+  for (let ep = 10; ep <= 30; ep += 1) {
+    filesB.push({
+      id: `b_ep${ep}`,
+      parent_id: "p_b",
+      path: `/ShowB/Ep${String(ep).padStart(2, "0")}.mp4`,
+      name: `Ep${String(ep).padStart(2, "0")}.mp4`,
+      size: 1000 + ep,
+      hash: `h_ep${ep}`,
+      kind: "drive#file",
+    });
+  }
+  const allFiles = [...filesA, ...filesB];
+
+  // Containment = 11/20 = 0.55 < 0.60 -> must NOT appear in Loose
+  const looseDet = detectDuplicateGroups(allFiles, { preset: "loose" });
+  assert.equal(looseDet.folderGroups.length, 0);
+
+  // Must appear in Partial (containment 0.55 >= 0.25 AND 11 >= 3 shared hash+size)
+  const partialDet = detectDuplicateGroups(allFiles, {
+    preset: "balanced",
+    folderSensitivity: "partial",
+  });
+  assert.equal(partialDet.folderGroups.length, 1);
+  assert.equal(partialDet.folderGroups[0].sharedHashCount, 11);
+
+  const folderA = { parentId: "p_a", path: "/ShowA" };
+  const folderB = { parentId: "p_b", path: "/ShowB" };
+
+  // Build merge plan B -> A
+  const plan = buildFolderMergePlan({
+    sourceFolder: folderB,
+    targetFolder: folderA,
+    files: allFiles,
+  });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.toMove.length, 10); // Ep 21..30
+  assert.equal(plan.toQuarantine.length, 11); // Ep 10..20
+  assert.equal(plan.conflicts.length, 0);
+
+  // Execute live merge B -> A with multi-page pagination & cacheDb
+  const drive = createMockPikPakDrive({ p_a: filesA, p_b: filesB });
+  const cacheDb = createMemoryCacheDb();
+  await cacheDb.upsertFiles(allFiles);
+
+  const res = await executeFolderMergeLive({
+    apiBase: drive.apiBase,
+    sourceFolder: folderB,
+    targetFolder: folderA,
+    confirmedPlan: plan,
+    cacheDb,
+    fetchFn: drive.fetchFn,
+    getLocalStorage: () => drive.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+    chunkSize: 4,
+  });
+
+  assert.equal(res.status, "completed");
+  assert.equal(res.movedIds.length, 10);
+  assert.equal(res.quarantinedIds.length, 11);
+  assert.equal(drive.folders.get("p_a").length, 30);
+  assert.equal(drive.folders.get("p_b").length, 0);
+  assert.equal(drive.folders.get("q_folder_live").length, 11);
+
+  // Single unified Undo receipt covers ALL 21 files (10 moved + 11 quarantined) back to p_b
+  const storedReceipt = await cacheDb.getLatestReceipt();
+  assert.ok(storedReceipt);
+  assert.equal(storedReceipt.items.length, 21);
+  assert.equal(
+    storedReceipt.items.every((it) => it.original_parent_id === "p_b"),
+    true
+  );
+
+  // 1-Click Undo restores all 21 files back to Folder B
+  const undoRes = await undoMoveReceipt({
+    apiBase: drive.apiBase,
+    receipt: storedReceipt,
+    fetchFn: drive.fetchFn,
+    getLocalStorage: () => drive.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(undoRes.restoredIds.length, 21);
+  assert.equal(undoRes.failedIds.length, 0);
+  assert.equal(drive.folders.get("p_b").length, 21);
+  assert.equal(drive.folders.get("p_a").length, 20);
+  assert.equal(drive.folders.get("q_folder_live").length, 0);
+});
+
+test("v2.2.0 Folder Merge handles reverse A->B, filename conflicts, unhashed files, and protected/invalid guards", async () => {
+  const folderA = { parentId: "p_a", path: "/SeriesA" };
+  const folderB = { parentId: "p_b", path: "/SeriesB" };
+
+  const filesA = [
+    { id: "a_shared", parent_id: "p_a", path: "/SeriesA/ep1.mp4", name: "ep1.mp4", size: 5000, hash: "h_ep1" },
+    { id: "a_unique", parent_id: "p_a", path: "/SeriesA/ep2.mp4", name: "ep2.mp4", size: 6000, hash: "h_ep2" },
+    // Unhashed subtitle/file -> must be treated as unique & moved
+    { id: "a_sub", parent_id: "p_a", path: "/SeriesA/ep2.srt", name: "ep2.srt", size: 120, hash: "" },
+    // Case-insensitive filename conflict with different content in B -> left untouched in A
+    { id: "a_conflict", parent_id: "p_a", path: "/SeriesA/Notes.TXT", name: "Notes.TXT", size: 300, hash: "h_notes_a" },
+  ];
+  const filesB = [
+    { id: "b_shared", parent_id: "p_b", path: "/SeriesB/ep1.mp4", name: "ep1.mp4", size: 5000, hash: "h_ep1" },
+    { id: "b_conflict", parent_id: "p_b", path: "/SeriesB/notes.txt", name: "notes.txt", size: 450, hash: "h_notes_b" },
+  ];
+
+  // Protected source blocked; protected target allowed
+  const blockedProt = buildFolderMergePlan({
+    sourceFolder: folderA,
+    targetFolder: folderB,
+    sourceFiles: filesA,
+    targetFiles: filesB,
+    protectedFolders: ["/SeriesA"],
+  });
+  assert.equal(blockedProt.ok, false);
+  assert.match(blockedProt.reason, /Protected Folder/);
+
+  // Root, missing parentId, quarantine, ancestor/descendant all blocked
+  assert.equal(validateFolderMergeTargets({ parentId: "", path: "/A" }, folderB).ok, false);
+  assert.equal(validateFolderMergeTargets({ parentId: "p1", path: "/" }, folderB).ok, false);
+  assert.equal(
+    validateFolderMergeTargets({ parentId: "q1", path: "/_Duplicates_Review" }, folderB).ok,
+    false
+  );
+  assert.equal(
+    validateFolderMergeTargets(folderA, { parentId: "p_sub", path: "/SeriesA/Sub" }).ok,
+    false
+  );
+
+  // Reverse merge A -> B when B is protected (allowed!)
+  const planAtoB = buildFolderMergePlan({
+    sourceFolder: folderA,
+    targetFolder: folderB,
+    sourceFiles: filesA,
+    targetFiles: filesB,
+    protectedFolders: ["/SeriesB"],
+  });
+  assert.equal(planAtoB.ok, true);
+  assert.deepEqual(planAtoB.toMoveIds, ["a_sub", "a_unique"]);
+  assert.deepEqual(planAtoB.toQuarantineIds, ["a_shared"]);
+  assert.deepEqual(planAtoB.conflictIds, ["a_conflict"]);
+
+  const drive = createMockPikPakDrive({ p_a: filesA, p_b: filesB });
+  const cacheDb = createMemoryCacheDb();
+  await cacheDb.upsertFiles([...filesA, ...filesB]);
+
+  const res = await executeFolderMergeLive({
+    apiBase: drive.apiBase,
+    sourceFolder: folderA,
+    targetFolder: folderB,
+    confirmedPlan: planAtoB,
+    protectedFolders: ["/SeriesB"],
+    trashEmptyFolders: true, // conflict remains in A -> must NOT trash A!
+    cacheDb,
+    fetchFn: drive.fetchFn,
+    getLocalStorage: () => drive.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+
+  assert.equal(res.status, "completed");
+  assert.deepEqual(res.movedIds.sort(), ["a_sub", "a_unique"]);
+  assert.deepEqual(res.quarantinedIds, ["a_shared"]);
+  assert.equal(res.trashedSourceFolder, false);
+  assert.deepEqual(
+    drive.folders.get("p_a").map((f) => f.id),
+    ["a_conflict"],
+    "Conflict file must remain untouched in source"
+  );
+  assert.equal(drive.folders.get("p_b").some((f) => f.id === "a_sub"), true);
+  assert.equal(drive.folders.get("p_b").some((f) => f.id === "b_conflict"), true);
+});
+
+test("v2.2.0 Folder Merge aborts on stale live plan, stops before quarantine on partial move failure/verify mismatch, preserves subfolders, and handles trashed-source 404 Undo without losing receipt", async () => {
+  const folderA = { parentId: "p_a", path: "/DestA" };
+  const folderB = { parentId: "p_b", path: "/SrcB" };
+
+  const filesA = [
+    { id: "a1", parent_id: "p_a", path: "/DestA/s1.mp4", name: "s1.mp4", size: 1000, hash: "h1" },
+  ];
+  const filesB = [
+    { id: "b1", parent_id: "p_b", path: "/SrcB/s1.mp4", name: "s1.mp4", size: 1000, hash: "h1" },
+    { id: "b2", parent_id: "p_b", path: "/SrcB/u1.mp4", name: "u1.mp4", size: 2000, hash: "h2" },
+    { id: "b3", parent_id: "p_b", path: "/SrcB/u2.mp4", name: "u2.mp4", size: 3000, hash: "h3" },
+  ];
+
+  const stalePlan = buildFolderMergePlan({
+    sourceFolder: folderB,
+    targetFolder: folderA,
+    sourceFiles: filesB,
+    targetFiles: filesA,
+  });
+
+  // 1. Stale live plan: a new file appeared live in SrcB after preview -> must abort for reconfirmation
+  const driveStale = createMockPikPakDrive({
+    p_a: filesA,
+    p_b: [
+      ...filesB,
+      { id: "b_new", parent_id: "p_b", path: "/SrcB/u3.mp4", name: "u3.mp4", size: 4000, hash: "h4" },
+    ],
+  });
+  const cacheDbStale = createMemoryCacheDb();
+  const staleRes = await executeFolderMergeLive({
+    apiBase: driveStale.apiBase,
+    sourceFolder: folderB,
+    targetFolder: folderA,
+    confirmedPlan: stalePlan,
+    cacheDb: cacheDbStale,
+    fetchFn: driveStale.fetchFn,
+    getLocalStorage: () => driveStale.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(staleRes.status, "stale_plan");
+  assert.equal(areFolderMergePlansEqual(stalePlan, staleRes.livePlan), false);
+  assert.equal(staleRes.livePlan.toMoveIds.includes("b_new"), true);
+  assert.equal(
+    driveStale.calls.some((c) => c.url.includes("batchMove")),
+    false,
+    "Stale plan must not move any files"
+  );
+
+  // 2. Partial move failure (chunk 2 fails): stops before quarantine & preserves progressive receipt
+  const driveFail = createMockPikPakDrive({ p_a: filesA, p_b: filesB });
+  let moveAttempt = 0;
+  driveFail.setFailOnMoveChunk(() => {
+    moveAttempt += 1;
+    return moveAttempt === 2 ? { status: 500 } : null;
+  });
+  const cacheDbFail = createMemoryCacheDb();
+  await cacheDbFail.upsertFiles([...filesA, ...filesB]);
+  const failRes = await executeFolderMergeLive({
+    apiBase: driveFail.apiBase,
+    sourceFolder: folderB,
+    targetFolder: folderA,
+    confirmedPlan: stalePlan,
+    cacheDb: cacheDbFail,
+    fetchFn: driveFail.fetchFn,
+    getLocalStorage: () => driveFail.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+    chunkSize: 1,
+  });
+  assert.equal(failRes.status, "error");
+  assert.equal(failRes.movedIds.length, 1);
+  assert.equal(failRes.quarantinedIds.length, 0);
+  const partialReceipt = await cacheDbFail.getLatestReceipt();
+  assert.ok(partialReceipt);
+  assert.equal(partialReceipt.status, "partial_error");
+  assert.deepEqual(
+    partialReceipt.items.map((i) => i.id),
+    failRes.movedIds
+  );
+
+  // 3. Target verification failure (moved file missing on target re-list): stops before quarantine & preserves receipt
+  const driveVerifyFail = createMockPikPakDrive({ p_a: filesA, p_b: filesB });
+  driveVerifyFail.setDropOnVerifyIds(["b3"]);
+  const cacheDbVerify = createMemoryCacheDb();
+  await cacheDbVerify.upsertFiles([...filesA, ...filesB]);
+  const verifyRes = await executeFolderMergeLive({
+    apiBase: driveVerifyFail.apiBase,
+    sourceFolder: folderB,
+    targetFolder: folderA,
+    confirmedPlan: stalePlan,
+    cacheDb: cacheDbVerify,
+    fetchFn: driveVerifyFail.fetchFn,
+    getLocalStorage: () => driveVerifyFail.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(verifyRes.status, "verify_failed");
+  assert.deepEqual(verifyRes.missingMovedIds, ["b3"]);
+  assert.equal(verifyRes.quarantinedIds.length, 0);
+  const verifyReceipt = await cacheDbVerify.getLatestReceipt();
+  assert.ok(verifyReceipt);
+  assert.equal(verifyReceipt.items.length, 2);
+
+  // 4. Subfolder in source is left untouched and blocks empty-folder trash
+  const driveSub = createMockPikPakDrive({
+    p_a: filesA,
+    p_b: [
+      ...filesB,
+      { id: "sub_folder_1", parent_id: "p_b", kind: "drive#folder", name: "Extras", trashed: false },
+    ],
+  });
+  const liveListCheck = await listFolderChildrenLive({
+    apiBase: driveSub.apiBase,
+    folderId: "p_b",
+    folderPath: "/SrcB",
+    fetchFn: driveSub.fetchFn,
+    getLocalStorage: () => driveSub.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(liveListCheck.hasSubfolders, true);
+  assert.equal(liveListCheck.subfolders.length, 1);
+  assert.equal(liveListCheck.files.length, 3);
+
+  const cacheDbSub = createMemoryCacheDb();
+  await cacheDbSub.upsertFiles([...filesA, ...filesB]);
+  const subRes = await executeFolderMergeLive({
+    apiBase: driveSub.apiBase,
+    sourceFolder: folderB,
+    targetFolder: folderA,
+    confirmedPlan: stalePlan,
+    trashEmptyFolders: true,
+    cacheDb: cacheDbSub,
+    fetchFn: driveSub.fetchFn,
+    getLocalStorage: () => driveSub.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(subRes.status, "completed");
+  assert.equal(subRes.trashedSourceFolder, false, "Subfolder must prevent trashing source folder");
+  assert.equal(driveSub.trashedFolders.has("p_b"), false);
+  assert.deepEqual(
+    driveSub.folders.get("p_b").map((x) => x.id),
+    ["sub_folder_1"]
+  );
+
+  // 5. Empty source folder trashed when toggle is ON + 1-Click Undo reports 404 without losing receipt
+  const driveTrash = createMockPikPakDrive({ p_a: filesA, p_b: filesB });
+  const cacheDbTrash = createMemoryCacheDb();
+  await cacheDbTrash.upsertFiles([...filesA, ...filesB]);
+  const trashRes = await executeFolderMergeLive({
+    apiBase: driveTrash.apiBase,
+    sourceFolder: folderB,
+    targetFolder: folderA,
+    confirmedPlan: stalePlan,
+    trashEmptyFolders: true,
+    cacheDb: cacheDbTrash,
+    fetchFn: driveTrash.fetchFn,
+    getLocalStorage: () => driveTrash.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(trashRes.status, "completed");
+  assert.equal(trashRes.trashedSourceFolder, true);
+  assert.equal(driveTrash.trashedFolders.has("p_b"), true);
+
+  const receiptAfterTrash = await cacheDbTrash.getLatestReceipt();
+  assert.ok(receiptAfterTrash);
+  assert.equal(receiptAfterTrash.items.length, 3);
+
+  const undo404 = await undoMoveReceipt({
+    apiBase: driveTrash.apiBase,
+    receipt: receiptAfterTrash,
+    fetchFn: driveTrash.fetchFn,
+    getLocalStorage: () => driveTrash.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(undo404.restoredIds.length, 0);
+  assert.equal(undo404.failedIds.length, 3);
+  assert.equal(undo404.failedGroups.length, 1);
+  assert.equal(undo404.failedGroups[0].status, 404);
+  assert.equal(undo404.failedGroups[0].parentId, "p_b");
+  // Receipt remains intact in cacheDbTrash (not deleted)
+  assert.equal((await cacheDbTrash.getLatestReceipt()).items.length, 3);
 });
