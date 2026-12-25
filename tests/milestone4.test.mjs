@@ -1040,3 +1040,125 @@ test("banded Levenshtein exactness and large-scale (10k+ files + boilerplate fol
     "Expected Tier 4 typo pair to be detected"
   );
 });
+
+test("selectFolderOverlapCopies scale regression: 2,500 shared files across 5,000+ groups completes < 200ms and enforces Protected + All-Copies Lock", () => {
+  const SHARED_COUNT = 2500;
+  const UNRELATED_GROUPS = 2500;
+  const sharedFilesA = [];
+  const sharedFilesB = [];
+  const allGroups = [];
+
+  for (let i = 0; i < SHARED_COUNT; i += 1) {
+    const hash = `h_shared_${i}`;
+    const fa = {
+      id: `a_${i}`,
+      parent_id: "pa",
+      path: `/FolderA/video_${i}.mp4`,
+      name: `video_${i}.mp4`,
+      size: 100000 + i,
+      hash,
+    };
+    const isProtSub = i < 50;
+    const fb = {
+      id: `b_${i}`,
+      parent_id: "pb",
+      path: isProtSub ? `/FolderB/KeepSub/video_${i}.mp4` : `/FolderB/video_${i}.mp4`,
+      name: `video_${i}.mp4`,
+      size: 100000 + i,
+      hash,
+    };
+    sharedFilesA.push(fa);
+    sharedFilesB.push(fb);
+    allGroups.push({
+      key: `exact:${hash}`,
+      tier: "exact",
+      items: [fa, fb],
+    });
+  }
+
+  // Add a large 500-item multi-tier group touching Folder B to catch any O(K^2) regression in Guard 2
+  const megaGroupItems = [];
+  for (let i = 0; i < 500; i += 1) {
+    megaGroupItems.push(sharedFilesB[i]);
+  }
+  megaGroupItems.push({
+    id: "mega_anchor",
+    parent_id: "p_mega",
+    path: "/Anchor/mega.mp4",
+    name: "mega.mp4",
+    size: 500000,
+    hash: "h_mega_anchor",
+  });
+  allGroups.push({
+    key: "name:mega_500",
+    tier: "name",
+    items: megaGroupItems,
+  });
+
+  // Add 2,500 unrelated groups that do not touch Folder B (must not be indexed)
+  for (let j = 0; j < UNRELATED_GROUPS; j += 1) {
+    allGroups.push({
+      key: `exact:unrel_${j}`,
+      tier: "exact",
+      items: [
+        { id: `u1_${j}`, path: `/Other1/f_${j}.mp4`, name: `f_${j}.mp4`, size: 1000, hash: `hu_${j}` },
+        { id: `u2_${j}`, path: `/Other2/f_${j}.mp4`, name: `f_${j}.mp4`, size: 1000, hash: `hu_${j}` },
+      ],
+    });
+  }
+
+  const folderGroup = {
+    key: "folders:pa::pb",
+    tier: "folders",
+    folderA: { path: "/FolderA" },
+    folderB: { path: "/FolderB" },
+    sharedFilesA,
+    sharedFilesB,
+  };
+
+  // Pre-select 10 counterparts in Folder A (indices 50..59) + the mega_anchor so Guard 1 & Guard 2 both activate
+  const mgr = createSelectionManager();
+  for (let i = 50; i < 60; i += 1) {
+    mgr.setSelected(`a_${i}`, true);
+  }
+  mgr.setSelected("mega_anchor", true);
+
+  const t0 = Date.now();
+  const res = mgr.selectFolderOverlap(folderGroup, {
+    target: "B",
+    protectedFolders: ["/FolderB/KeepSub"],
+    allGroups,
+  });
+  const elapsedMs = Date.now() - t0;
+
+  assert.ok(
+    elapsedMs < 200,
+    `Expected selectFolderOverlapCopies on ${SHARED_COUNT} shared files / ${allGroups.length} groups < 200ms, took ${elapsedMs}ms`
+  );
+  // 50 protected (0..49) + 10 locked by pre-selected Folder A counterparts (50..59) = 60 skipped -> 2440 selected
+  // Note: megaGroupItems has b_0..b_49 (protected, unselected) so mega_500 still has 50 unselected items.
+  assert.equal(res.skippedProtected, 50);
+  assert.equal(res.skippedLock, 10);
+  assert.equal(res.selected, SHARED_COUNT - 60);
+  assert.equal(mgr.checkLock(allGroups).ok, true);
+
+  // Also test with empty protectedFolders and mega_anchor pre-selected -> mega_500 MUST leave 1 copy unselected!
+  const mgr2 = createSelectionManager();
+  mgr2.setSelected("mega_anchor", true);
+  const t1 = Date.now();
+  const res2 = mgr2.selectFolderOverlap(folderGroup, {
+    target: "B",
+    protectedFolders: [],
+    allGroups,
+  });
+  const elapsedMs2 = Date.now() - t1;
+
+  assert.ok(
+    elapsedMs2 < 200,
+    `Expected unprotected selectFolderOverlapCopies < 200ms, took ${elapsedMs2}ms`
+  );
+  assert.equal(res2.skippedProtected, 0);
+  assert.equal(res2.skippedLock, 1, "Expected Guard 2 to block the final unselected item in mega_500");
+  assert.equal(res2.selected, SHARED_COUNT - 1);
+  assert.equal(mgr2.checkLock(allGroups).ok, true);
+});

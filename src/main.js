@@ -196,9 +196,10 @@ export function initApp() {
     const lockCheck = selection.checkLock(detectionResult.groups);
     offendingGroupKeys = lockCheck.offendingGroupKeys;
 
-    const visibleGroups = getVisibleGroups();
-    const visibleFolderGroups = getVisibleFolderGroups();
-    const activeList = filterState.tier === "folders" ? visibleFolderGroups : visibleGroups;
+    const isFoldersTab = filterState.tier === "folders";
+    const visibleGroups = isFoldersTab ? [] : getVisibleGroups();
+    const visibleFolderGroups = isFoldersTab ? getVisibleFolderGroups() : [];
+    const activeList = isFoldersTab ? visibleFolderGroups : visibleGroups;
     const clampedWindow = sliceGroupWindow(activeList, {
       page: currentPage,
       pageSize: DEFAULT_GROUP_PAGE_SIZE,

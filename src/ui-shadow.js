@@ -2190,14 +2190,26 @@ export function createShadowUI({
   }
 
   function renderFolderCard(fg, protectedFolders, selectedSet) {
-    const protA = isPathProtected(fg.folderA.path, protectedFolders);
-    const protB = isPathProtected(fg.folderB.path, protectedFolders);
+    const hasProtected = Array.isArray(protectedFolders) && protectedFolders.length > 0;
+    const protA = hasProtected && isPathProtected(fg.folderA.path, protectedFolders);
+    const protB = hasProtected && isPathProtected(fg.folderB.path, protectedFolders);
     const jaccardPct = Math.round((Number(fg.jaccard) || 0) * 100);
     const containmentPct = Math.round((Number(fg.containment) || 0) * 100);
-    const selectedInB = (fg.sharedFilesB || []).filter((f) => selectedSet.has(f.id)).length;
-    const selectableInB = (fg.sharedFilesB || []).filter(
-      (f) => !isPathProtected(f, protectedFolders)
-    ).length;
+    const sharedB = fg.sharedFilesB || [];
+    let selectedInB = 0;
+    for (let i = 0; i < sharedB.length; i += 1) {
+      if (selectedSet.has(sharedB[i].id)) selectedInB += 1;
+    }
+    let selectableInB = 0;
+    if (!hasProtected) {
+      selectableInB = sharedB.length;
+    } else if (protB) {
+      selectableInB = 0;
+    } else {
+      for (let i = 0; i < sharedB.length; i += 1) {
+        if (!isPathProtected(sharedB[i], protectedFolders)) selectableInB += 1;
+      }
+    }
 
     const headerLeft = createEl(doc, "div", { className: "ppd-group-title" }, [
       createEl(doc, "span", {

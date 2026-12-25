@@ -221,31 +221,67 @@ export function selectFolderOverlapCopies(
       ? folderGroup.sharedFilesA
       : [];
 
-  // Map counterpart copies by lowercase hash
-  const counterpartByHash = new Map();
-  for (const f of counterpartFiles) {
-    const h = typeof f.hash === "string" ? f.hash.trim().toLowerCase() : "";
-    if (!h) continue;
-    let list = counterpartByHash.get(h);
-    if (!list) {
-      list = [];
-      counterpartByHash.set(h, list);
+  const hasProtected = Array.isArray(protectedFolders) && protectedFolders.length > 0;
+
+  // Build target ID set so we only index relevant groups from allGroups
+  const targetIdSet = new Set();
+  for (const item of targetFiles) {
+    if (item && item.id) {
+      targetIdSet.add(item.id);
     }
-    list.push(f);
   }
 
-  // Index duplicate groups by item ID for fast lock checks
+  // O(1) Guard 1: track unselected counterpart counts by lowercase hash
+  const unselectedCounterpartCountByHash = new Map();
+  const counterpartIdToHash = new Map();
+  const seenCounterpartIds = new Set();
+  for (const f of counterpartFiles) {
+    if (!f || !f.id) continue;
+    const h = typeof f.hash === "string" ? f.hash.trim().toLowerCase() : "";
+    if (!h) continue;
+    if (seenCounterpartIds.has(f.id)) continue;
+    seenCounterpartIds.add(f.id);
+    counterpartIdToHash.set(f.id, h);
+    if (!selectedSet.has(f.id)) {
+      unselectedCounterpartCountByHash.set(
+        h,
+        (unselectedCounterpartCountByHash.get(h) || 0) + 1
+      );
+    }
+  }
+
+  // O(1) Guard 2: index only groups containing at least one target ID and precompute unselected counts
   const groupsByItemId = new Map();
+  const unselectedCountByGroup = new Map();
   for (const g of Array.isArray(allGroups) ? allGroups : []) {
     const items = Array.isArray(g && g.items) ? g.items : [];
-    for (const it of items) {
-      let list = groupsByItemId.get(it.id);
-      if (!list) {
-        list = [];
-        groupsByItemId.set(it.id, list);
+    let hasTarget = false;
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it && it.id && targetIdSet.has(it.id)) {
+        hasTarget = true;
+        break;
       }
-      list.push(g);
     }
+    if (!hasTarget) continue;
+
+    let unselectedCount = 0;
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (!it || !it.id) continue;
+      if (!selectedSet.has(it.id)) {
+        unselectedCount += 1;
+      }
+      if (targetIdSet.has(it.id)) {
+        let list = groupsByItemId.get(it.id);
+        if (!list) {
+          list = [];
+          groupsByItemId.set(it.id, list);
+        }
+        list.push(g);
+      }
+    }
+    unselectedCountByGroup.set(g, unselectedCount);
   }
 
   let selected = 0;
@@ -254,8 +290,23 @@ export function selectFolderOverlapCopies(
 
   for (const item of targetFiles) {
     if (!item || !item.id) continue;
-    if (isPathProtected(item, protectedFolders)) {
-      selectedSet.delete(item.id);
+    if (hasProtected && isPathProtected(item, protectedFolders)) {
+      if (selectedSet.delete(item.id)) {
+        const protGroups = groupsByItemId.get(item.id);
+        if (protGroups) {
+          for (let i = 0; i < protGroups.length; i += 1) {
+            const g = protGroups[i];
+            unselectedCountByGroup.set(g, (unselectedCountByGroup.get(g) || 0) + 1);
+          }
+        }
+        if (counterpartIdToHash.has(item.id)) {
+          const ch = counterpartIdToHash.get(item.id);
+          unselectedCounterpartCountByHash.set(
+            ch,
+            (unselectedCounterpartCountByHash.get(ch) || 0) + 1
+          );
+        }
+      }
       skippedProtected += 1;
       continue;
     }
@@ -263,23 +314,22 @@ export function selectFolderOverlapCopies(
 
     // Guard 1: ensure at least one counterpart copy in the other folder remains unselected
     const h = typeof item.hash === "string" ? item.hash.trim().toLowerCase() : "";
-    const counterparts = counterpartByHash.get(h) || [];
-    const hasSafeCounterpart = counterparts.some((c) => !selectedSet.has(c.id));
-    if (!hasSafeCounterpart) {
+    const minNeededCounterparts = counterpartIdToHash.get(item.id) === h ? 1 : 0;
+    const safeCounterpartCount = h ? unselectedCounterpartCountByHash.get(h) || 0 : 0;
+    if (safeCounterpartCount <= minNeededCounterparts) {
       skippedLock += 1;
       continue;
     }
 
     // Guard 2: ensure selecting item does not trigger All-Copies Lock in any active duplicate group
-    const relatedGroups = groupsByItemId.get(item.id) || [];
+    const relatedGroups = groupsByItemId.get(item.id);
     let wouldLock = false;
-    for (const g of relatedGroups) {
-      const remainingUnselected = g.items.filter(
-        (it) => it.id !== item.id && !selectedSet.has(it.id)
-      );
-      if (remainingUnselected.length === 0) {
-        wouldLock = true;
-        break;
+    if (relatedGroups) {
+      for (let i = 0; i < relatedGroups.length; i += 1) {
+        if ((unselectedCountByGroup.get(relatedGroups[i]) || 0) <= 1) {
+          wouldLock = true;
+          break;
+        }
       }
     }
     if (wouldLock) {
@@ -289,6 +339,19 @@ export function selectFolderOverlapCopies(
 
     selectedSet.add(item.id);
     selected += 1;
+    if (relatedGroups) {
+      for (let i = 0; i < relatedGroups.length; i += 1) {
+        const g = relatedGroups[i];
+        unselectedCountByGroup.set(g, (unselectedCountByGroup.get(g) || 0) - 1);
+      }
+    }
+    if (counterpartIdToHash.has(item.id)) {
+      const ch = counterpartIdToHash.get(item.id);
+      unselectedCounterpartCountByHash.set(
+        ch,
+        (unselectedCounterpartCountByHash.get(ch) || 0) - 1
+      );
+    }
   }
 
   return { selected, skippedProtected, skippedLock, totalSelected: selectedSet.size };
