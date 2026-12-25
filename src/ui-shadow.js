@@ -1427,6 +1427,20 @@ export function createShadowUI({
       }),
   });
 
+  const autoSelectExactPageBtn = createEl(doc, "button", {
+    className: "ppd-btn ppd-btn-info",
+    type: "button",
+    title: "Apply Keep-1 to Tier 1 Exact groups on the current page only (clears off-page selection)",
+    textContent: "Auto-Select T1 (This Page)",
+    onClick: () =>
+      onAutoSelect({
+        rule: keepRuleSelect.value,
+        preferredFolder: preferredFolderInput.value.trim(),
+        tiers: ["exact"],
+        currentPageOnly: true,
+      }),
+  });
+
   const autoSelectTabBtn = createEl(doc, "button", {
     className: "ppd-btn",
     type: "button",
@@ -1885,6 +1899,7 @@ export function createShadowUI({
           keepRuleSelect,
           preferredFolderInput,
           autoSelectExactBtn,
+          autoSelectExactPageBtn,
           autoSelectTabBtn,
           selectByFolderBtn,
           invertSelBtn,

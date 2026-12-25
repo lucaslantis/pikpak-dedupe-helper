@@ -6347,6 +6347,20 @@
         }),
     });
 
+    const autoSelectExactPageBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-info",
+      type: "button",
+      title: "Apply Keep-1 to Tier 1 Exact groups on the current page only (clears off-page selection)",
+      textContent: "Auto-Select T1 (This Page)",
+      onClick: () =>
+        onAutoSelect({
+          rule: keepRuleSelect.value,
+          preferredFolder: preferredFolderInput.value.trim(),
+          tiers: ["exact"],
+          currentPageOnly: true,
+        }),
+    });
+
     const autoSelectTabBtn = createEl(doc, "button", {
       className: "ppd-btn",
       type: "button",
@@ -6805,6 +6819,7 @@
             keepRuleSelect,
             preferredFolderInput,
             autoSelectExactBtn,
+            autoSelectExactPageBtn,
             autoSelectTabBtn,
             selectByFolderBtn,
             invertSelBtn,
@@ -8230,7 +8245,35 @@
         selection.setSelected(id, checked);
         renderReviewState(ui);
       },
-      onAutoSelect({ rule, preferredFolder, tiers }) {
+      onAutoSelect({ rule, preferredFolder, tiers, currentPageOnly = false }) {
+        if (currentPageOnly) {
+          if (filterState.tier === "folders") {
+            ui.setStatus(
+              "Switch to All or Exact (T1) tab to auto-select T1 groups on the current page."
+            );
+            return;
+          }
+          const win = sliceGroupWindow(getVisibleGroups(), {
+            page: currentPage,
+            pageSize: DEFAULT_GROUP_PAGE_SIZE,
+          });
+          currentPage = win.page;
+          const res = selection.applyKeepOne(win.items, {
+            rule,
+            preferredFolder,
+            tiers: ["exact"],
+            protectedFolders,
+            clearBefore: true,
+          });
+          renderReviewState(ui);
+          const protNote =
+            res.skippedProtected > 0 ? ` (${res.skippedProtected} protected file(s) skipped)` : "";
+          ui.setStatus(
+            `Keep-1 (${rule}) selected ${res.itemsSelected} duplicate(s) across ${res.groupsAffected} T1 group(s) on Page ${win.page}${protNote}.`
+          );
+          return;
+        }
+
         const res = selection.applyKeepOne(detectionResult.groups, {
           rule,
           preferredFolder,

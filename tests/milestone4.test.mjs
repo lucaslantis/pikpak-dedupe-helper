@@ -1162,3 +1162,126 @@ test("selectFolderOverlapCopies scale regression: 2,500 shared files across 5,00
   assert.equal(res2.selected, SHARED_COUNT - 1);
   assert.equal(mgr2.checkLock(allGroups).ok, true);
 });
+
+test("Auto-Select T1 (This Page) selects only Exact (T1) duplicates on the active page, clears off-page selection, ignores non-Exact tiers, and honors Protected Folders", () => {
+  const groups = [];
+  // Page 1 (indices 0..39): 38 exact groups + 2 non-exact groups (name, duration)
+  for (let i = 0; i < 38; i += 1) {
+    groups.push({
+      key: `exact:p1_${i}`,
+      tier: "exact",
+      items: [
+        { id: `p1_${i}_a`, path: `/A/p1_${i}.mp4`, name: `p1_${i}.mp4`, size: 2000, hash: `hp1_${i}` },
+        { id: `p1_${i}_b`, path: `/B/p1_${i}.mp4`, name: `p1_${i}.mp4`, size: 2000, hash: `hp1_${i}` },
+      ],
+    });
+  }
+  groups.push({
+    key: "name:p1_non_exact",
+    tier: "name",
+    items: [
+      { id: "p1_name_a", path: "/A/clip_1080p.mp4", name: "clip_1080p.mp4", size: 4000, hash: "hna" },
+      { id: "p1_name_b", path: "/B/clip_720p.mp4", name: "clip_720p.mp4", size: 2000, hash: "hnb" },
+    ],
+  });
+  groups.push({
+    key: "duration:p1_non_exact",
+    tier: "duration",
+    items: [
+      { id: "p1_dur_a", path: "/A/dur_a.mp4", name: "dur_a.mp4", size: 4000, hash: "hda" },
+      { id: "p1_dur_b", path: "/B/dur_b.mp4", name: "dur_b.mp4", size: 3000, hash: "hdb" },
+    ],
+  });
+
+  // Page 2 (indices 40..79): 37 normal exact + 1 protected-both exact + 1 protected-keeper exact + 1 visual tier
+  for (let i = 0; i < 37; i += 1) {
+    groups.push({
+      key: `exact:p2_${i}`,
+      tier: "exact",
+      items: [
+        { id: `p2_${i}_a`, path: `/A/p2_${i}.mp4`, name: `p2_${i}.mp4`, size: 5000, hash: `hp2_${i}` },
+        { id: `p2_${i}_b`, path: `/B/p2_${i}.mp4`, name: `p2_${i}.mp4`, size: 5000, hash: `hp2_${i}` },
+      ],
+    });
+  }
+  groups.push({
+    key: "exact:p2_both_prot",
+    tier: "exact",
+    items: [
+      { id: "p2_bp_a", path: "/Protected/v1.mp4", name: "v1.mp4", size: 5000, hash: "hbp" },
+      { id: "p2_bp_b", path: "/Protected/sub/v1.mp4", name: "v1.mp4", size: 5000, hash: "hbp" },
+    ],
+  });
+  groups.push({
+    key: "exact:p2_one_prot",
+    tier: "exact",
+    items: [
+      { id: "p2_op_big", path: "/Unprotected/v2.mp4", name: "v2.mp4", size: 9000, hash: "hop" },
+      { id: "p2_op_small_prot", path: "/Protected/v2.mp4", name: "v2.mp4", size: 3000, hash: "hop" },
+    ],
+  });
+  groups.push({
+    key: "visual:p2_non_exact",
+    tier: "visual",
+    items: [
+      { id: "p2_vis_a", path: "/A/vis_a.mp4", name: "vis_a.mp4", size: 4000, hash: "hva" },
+      { id: "p2_vis_b", path: "/B/vis_b.mp4", name: "vis_b.mp4", size: 3000, hash: "hvb" },
+    ],
+  });
+
+  // Page 3 (indices 80..84): 5 exact groups
+  for (let i = 0; i < 5; i += 1) {
+    groups.push({
+      key: `exact:p3_${i}`,
+      tier: "exact",
+      items: [
+        { id: `p3_${i}_a`, path: `/A/p3_${i}.mp4`, name: `p3_${i}.mp4`, size: 2000, hash: `hp3_${i}` },
+        { id: `p3_${i}_b`, path: `/B/p3_${i}.mp4`, name: `p3_${i}.mp4`, size: 2000, hash: `hp3_${i}` },
+      ],
+    });
+  }
+
+  const mgr = createSelectionManager();
+  // Pre-select an off-page item on Page 1 and Page 3 -> must be cleared when running on Page 2
+  mgr.setSelected("p1_0_b", true);
+  mgr.setSelected("p3_0_b", true);
+
+  const page2Win = sliceGroupWindow(groups, { page: 2, pageSize: DEFAULT_GROUP_PAGE_SIZE });
+  assert.equal(page2Win.page, 2);
+  assert.equal(page2Win.items.length, 40);
+
+  const res = mgr.applyKeepOne(page2Win.items, {
+    rule: "largest",
+    tiers: ["exact"],
+    protectedFolders: ["/Protected"],
+    clearBefore: true,
+  });
+
+  // 37 normal exact + 1 unprotected copy from p2_one_prot = 38 selected; both-protected skipped (1), visual ignored, off-page cleared
+  assert.equal(res.groupsAffected, 38);
+  assert.equal(res.itemsSelected, 38);
+  assert.equal(res.skippedProtected, 1);
+  assert.equal(mgr.size(), 38);
+  assert.equal(mgr.isSelected("p1_0_b"), false, "Page 1 selection must be cleared");
+  assert.equal(mgr.isSelected("p3_0_b"), false, "Page 3 selection must be cleared");
+  assert.equal(mgr.isSelected("p2_vis_b"), false, "Non-Exact visual group on Page 2 must be untouched");
+  assert.equal(mgr.isSelected("p2_bp_a"), false, "Protected copy must never be selected");
+  assert.equal(mgr.isSelected("p2_bp_b"), false, "Protected copy must never be selected");
+  assert.equal(mgr.isSelected("p2_op_small_prot"), false, "Protected smaller copy must be kept");
+  assert.equal(mgr.isSelected("p2_op_big"), true, "Unprotected larger copy must be selected when other copy is protected");
+  assert.equal(mgr.checkLock(groups).ok, true);
+
+  // Also verify Page 1 skips name & duration tiers
+  const page1Win = sliceGroupWindow(groups, { page: 1, pageSize: DEFAULT_GROUP_PAGE_SIZE });
+  const res1 = mgr.applyKeepOne(page1Win.items, {
+    rule: "largest",
+    tiers: ["exact"],
+    protectedFolders: ["/Protected"],
+    clearBefore: true,
+  });
+  assert.equal(res1.groupsAffected, 38);
+  assert.equal(res1.itemsSelected, 38);
+  assert.equal(mgr.isSelected("p1_name_b"), false);
+  assert.equal(mgr.isSelected("p1_dur_b"), false);
+  assert.equal(mgr.isSelected("p2_op_big"), false, "Page 2 selection must be cleared when selecting Page 1");
+});
