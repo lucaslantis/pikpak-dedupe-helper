@@ -17,6 +17,7 @@ import {
   validateFolderMergeTargets,
   buildFolderMergePlan,
   areFolderMergePlansEqual,
+  buildBatchExactBPlan,
 } from "../src/dedupe-folders.js";
 import {
   detectDuplicateGroups,
@@ -48,12 +49,14 @@ import {
   listFolderChildrenLive,
   batchMoveFiles,
   undoMoveReceipt,
+  createActionController,
 } from "../src/api.js";
 import {
   collectEmptyFolderCandidates,
   trashVerifiedEmptyFolders,
   validateTrashFolderTarget,
   executeFolderMergeLive,
+  executeBatchExactBLive,
 } from "../src/main.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -357,12 +360,12 @@ test("sliceGroupWindow paginates 10,000+ groups cleanly with default pageSize 40
   assert.equal(emptyWin.hasNext, false);
 });
 
-test("final v2.2.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
+test("final v2.3.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
   const distPath = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
   assert.ok(fs.existsSync(distPath), "dist/pikpak-dedupe-helper.user.js must exist");
   const distSrc = fs.readFileSync(distPath, "utf8");
 
-  assert.match(distSrc, /^\/\/ @version\s+2\.2\.0$/m);
+  assert.match(distSrc, /^\/\/ @version\s+2\.3\.0$/m);
   assert.match(distSrc, /^\/\/ @grant\s+GM_xmlhttpRequest$/m);
   assert.match(distSrc, /^\/\/ @connect\s+\*$/m);
   assert.doesNotMatch(distSrc, /innerHTML/);
@@ -2169,4 +2172,397 @@ test("v2.2.0 Folder Merge aborts on stale live plan, stops before quarantine on 
   assert.equal(undo404.failedGroups[0].parentId, "p_b");
   // Receipt remains intact in cacheDbTrash (not deleted)
   assert.equal((await cacheDbTrash.getLatestReceipt()).items.length, 3);
+});
+
+test("v2.3.0 buildBatchExactBPlan selects 100%-contained B, excludes 99%-contained/protected/root/quarantine, honors requireExactJaccard, and enforces keeper-pinning across 3-folder chains/cycles", () => {
+  const mkPair = ({
+    key,
+    aId,
+    aPath,
+    bId,
+    bPath,
+    bFiles = 2,
+    sharedB = 2,
+    bBytes = 2000,
+    containment = 1.0,
+    jaccard = 1.0,
+  }) => ({
+    key,
+    folderA: { key: `${aId}::${aPath}`, parentId: aId, path: aPath, fileCount: 4, totalBytes: 4000 },
+    folderB: { key: `${bId}::${bPath}`, parentId: bId, path: bPath, fileCount: bFiles, totalBytes: bBytes },
+    sharedFilesB: Array.from({ length: sharedB }, (_, i) => ({ id: `${bId}_f${i}`, size: 1000 })),
+    containment,
+    jaccard,
+  });
+
+  const groups = [
+    // 1. 100% contained subset (jaccard 0.50, containment 1.00) -> qualifies under default, excluded when requireExactJaccard=true
+    mkPair({
+      key: "sub1",
+      aId: "pa1",
+      aPath: "/Super1",
+      bId: "pb1",
+      bPath: "/Sub1",
+      bFiles: 2,
+      sharedB: 2,
+      bBytes: 2500,
+      containment: 1.0,
+      jaccard: 0.5,
+    }),
+    // 2. 99% contained (1 unique file in B: sharedB=99 vs bFiles=100) -> MUST be excluded
+    mkPair({
+      key: "almost",
+      aId: "pa2",
+      aPath: "/BigA",
+      bId: "pb2",
+      bPath: "/AlmostB",
+      bFiles: 100,
+      sharedB: 99,
+      bBytes: 10000,
+      containment: 0.99,
+      jaccard: 0.99,
+    }),
+    // 3. 100% containment on hashed files, but 1 unhashed file in B (sharedFilesB.length < fileCount) -> MUST be excluded
+    mkPair({
+      key: "unhashed",
+      aId: "pa3",
+      aPath: "/HashedA",
+      bId: "pb3",
+      bPath: "/UnhashedB",
+      bFiles: 3,
+      sharedB: 2,
+      bBytes: 3000,
+      containment: 1.0,
+      jaccard: 1.0,
+    }),
+    // 4. Protected Folder B -> MUST be excluded and counted in skippedProtected
+    mkPair({
+      key: "prot",
+      aId: "pa4",
+      aPath: "/OtherA",
+      bId: "pb4",
+      bPath: "/Favorites/KeepMe",
+      bFiles: 2,
+      sharedB: 2,
+      bBytes: 2000,
+      containment: 1.0,
+      jaccard: 1.0,
+    }),
+    // 5. Root folder B -> MUST be excluded
+    mkPair({
+      key: "rootB",
+      aId: "pa5",
+      aPath: "/SomeA",
+      bId: "pb5",
+      bPath: "/",
+      bFiles: 2,
+      sharedB: 2,
+      bBytes: 2000,
+      containment: 1.0,
+      jaccard: 1.0,
+    }),
+    // 6. Quarantine folder B -> MUST be excluded
+    mkPair({
+      key: "quarB",
+      aId: "pa6",
+      aPath: "/SomeA2",
+      bId: "q_id",
+      bPath: "/_Duplicates_Review",
+      bFiles: 2,
+      sharedB: 2,
+      bBytes: 2000,
+      containment: 1.0,
+      jaccard: 1.0,
+    }),
+    // 7-9. 3-folder chain/cycle: X==Y, Y==Z, Z==X -> keeper pinning guarantees X is NEVER deleted!
+    mkPair({
+      key: "xy",
+      aId: "px",
+      aPath: "/ChainX",
+      bId: "py",
+      bPath: "/ChainY",
+      bFiles: 3,
+      sharedB: 3,
+      bBytes: 3000,
+      containment: 1.0,
+      jaccard: 1.0,
+    }),
+    mkPair({
+      key: "yz",
+      aId: "py",
+      aPath: "/ChainY",
+      bId: "pz",
+      bPath: "/ChainZ",
+      bFiles: 3,
+      sharedB: 3,
+      bBytes: 3000,
+      containment: 1.0,
+      jaccard: 1.0,
+    }),
+    mkPair({
+      key: "zx",
+      aId: "pz",
+      aPath: "/ChainZ",
+      bId: "px",
+      bPath: "/ChainX",
+      bFiles: 3,
+      sharedB: 3,
+      bBytes: 3000,
+      containment: 1.0,
+      jaccard: 1.0,
+    }),
+    // 10. X==Z -> allowed since X is pinned keeper and Z is neither keeper nor planned source yet
+    mkPair({
+      key: "xz",
+      aId: "px",
+      aPath: "/ChainX",
+      bId: "pz",
+      bPath: "/ChainZ",
+      bFiles: 3,
+      sharedB: 3,
+      bBytes: 3000,
+      containment: 1.0,
+      jaccard: 1.0,
+    }),
+  ];
+
+  const defaultPlan = buildBatchExactBPlan(groups, {
+    protectedFolders: ["/Favorites"],
+    quarantineFolderId: "q_id",
+    requireExactJaccard: false,
+  });
+
+  assert.deepEqual(
+    defaultPlan.pairs.map((p) => p.key),
+    ["sub1", "xy", "xz"]
+  );
+  assert.equal(defaultPlan.skippedNot100, 2); // almost + unhashed
+  assert.equal(defaultPlan.skippedProtected, 1); // prot
+  assert.equal(defaultPlan.skippedChain, 2); // yz (A=Y already planned source) + zx (B=X is pinned keeper)
+  assert.equal(defaultPlan.totalFiles, 2 + 3 + 3);
+  assert.equal(defaultPlan.totalBytes, 2500 + 3000 + 3000);
+  // Keeper X is never a planned source
+  assert.equal(
+    defaultPlan.pairs.some((p) => p.folderB.parentId === "px"),
+    false
+  );
+
+  // requireExactJaccard=true excludes sub1 (jaccard 0.5)
+  const exactPlan = buildBatchExactBPlan(groups, {
+    protectedFolders: ["/Favorites"],
+    quarantineFolderId: "q_id",
+    requireExactJaccard: true,
+  });
+  assert.deepEqual(
+    exactPlan.pairs.map((p) => p.key),
+    ["xy", "xz"]
+  );
+  assert.equal(exactPlan.skippedNot100, 3);
+});
+
+test("v2.3.0 Live Mode 2 (trash) skips B on live subfolder or unshared file, and trashes B only when 0 subfolders + 100% hash+size match in A", async () => {
+  const drive = createMockPikPakDrive({
+    // Pair 1: 100% exact match, 0 subfolders -> MUST trash p_b1
+    p_a1: [
+      { id: "a1_1", parent_id: "p_a1", path: "/Keep1/v1.mp4", name: "v1.mp4", size: 1000, hash: "h1", kind: "drive#file" },
+      { id: "a1_2", parent_id: "p_a1", path: "/Keep1/v2.mp4", name: "v2.mp4", size: 2000, hash: "h2", kind: "drive#file" },
+    ],
+    p_b1: [
+      { id: "b1_1", parent_id: "p_b1", path: "/Dup1/v1.mp4", name: "v1.mp4", size: 1000, hash: "h1", kind: "drive#file" },
+      { id: "b1_2", parent_id: "p_b1", path: "/Dup1/v2.mp4", name: "v2.mp4", size: 2000, hash: "h2", kind: "drive#file" },
+    ],
+    // Pair 2: live API reveals a subfolder inside p_b2 -> MUST skip p_b2
+    p_a2: [
+      { id: "a2_1", parent_id: "p_a2", path: "/Keep2/v1.mp4", name: "v1.mp4", size: 1000, hash: "h3", kind: "drive#file" },
+    ],
+    p_b2: [
+      { id: "b2_1", parent_id: "p_b2", path: "/Dup2/v1.mp4", name: "v1.mp4", size: 1000, hash: "h3", kind: "drive#file" },
+      { id: "sub_b2", parent_id: "p_b2", kind: "drive#folder", name: "NestedExtras", trashed: false },
+    ],
+    // Pair 3: live API reveals an unshared file in p_b3 -> MUST skip p_b3
+    p_a3: [
+      { id: "a3_1", parent_id: "p_a3", path: "/Keep3/v1.mp4", name: "v1.mp4", size: 1000, hash: "h4", kind: "drive#file" },
+    ],
+    p_b3: [
+      { id: "b3_1", parent_id: "p_b3", path: "/Dup3/v1.mp4", name: "v1.mp4", size: 1000, hash: "h4", kind: "drive#file" },
+      { id: "b3_extra", parent_id: "p_b3", path: "/Dup3/unique.mp4", name: "unique.mp4", size: 500, hash: "h_unique", kind: "drive#file" },
+    ],
+  });
+
+  const cached = [
+    ...drive.folders.get("p_a1"),
+    ...drive.folders.get("p_b1"),
+    ...drive.folders.get("p_a2"),
+    drive.folders.get("p_b2")[0],
+    ...drive.folders.get("p_a3"),
+    drive.folders.get("p_b3")[0],
+  ];
+  const cacheDb = createMemoryCacheDb();
+  await cacheDb.upsertFiles(cached);
+
+  const pairs = [
+    { folderA: { parentId: "p_a1", path: "/Keep1" }, folderB: { parentId: "p_b1", path: "/Dup1" } },
+    { folderA: { parentId: "p_a2", path: "/Keep2" }, folderB: { parentId: "p_b2", path: "/Dup2" } },
+    { folderA: { parentId: "p_a3", path: "/Keep3" }, folderB: { parentId: "p_b3", path: "/Dup3" } },
+  ];
+
+  const res = await executeBatchExactBLive({
+    apiBase: drive.apiBase,
+    pairs,
+    mode: "trash",
+    cacheDb,
+    cachedFiles: cached,
+    fetchFn: drive.fetchFn,
+    getLocalStorage: () => drive.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+
+  assert.equal(res.status, "completed");
+  assert.equal(res.processedCount, 1);
+  assert.equal(res.skippedCount, 2);
+  assert.equal(res.errorCount, 0);
+  assert.deepEqual(res.trashedFolderIds, ["p_b1"]);
+  assert.equal(drive.trashedFolders.has("p_b1"), true);
+  assert.equal(drive.trashedFolders.has("p_b2"), false);
+  assert.equal(drive.trashedFolders.has("p_b3"), false);
+  assert.deepEqual(res.removedFileIds.sort(), ["b1_1", "b1_2"]);
+
+  // Cache DB no longer has p_b1's files
+  const remainingCachedIds = (await cacheDb.getAllFiles()).map((f) => f.id);
+  assert.equal(remainingCachedIds.includes("b1_1"), false);
+  assert.equal(remainingCachedIds.includes("b1_2"), false);
+  assert.equal(remainingCachedIds.includes("b2_1"), true);
+  assert.equal(remainingCachedIds.includes("b3_1"), true);
+});
+
+test("v2.3.0 Live Mode 1 (merge) processes multiple pairs sequentially into ONE combined Undo receipt and honors mid-batch Cancel without losing completed entries", async () => {
+  // 1. Full 2-pair sequential merge into ONE combined Undo receipt + 1-Click Undo
+  const drive = createMockPikPakDrive({
+    p_a1: [
+      { id: "a1_1", parent_id: "p_a1", path: "/KeepA1/v1.mp4", name: "v1.mp4", size: 1000, hash: "h1", kind: "drive#file" },
+    ],
+    p_b1: [
+      { id: "b1_1", parent_id: "p_b1", path: "/DupB1/v1.mp4", name: "v1.mp4", size: 1000, hash: "h1", kind: "drive#file" },
+      { id: "b1_u", parent_id: "p_b1", path: "/DupB1/live_extra.mp4", name: "live_extra.mp4", size: 500, hash: "h_u1", kind: "drive#file" },
+    ],
+    p_a2: [
+      { id: "a2_1", parent_id: "p_a2", path: "/KeepA2/v2.mp4", name: "v2.mp4", size: 2000, hash: "h2", kind: "drive#file" },
+    ],
+    p_b2: [
+      { id: "b2_1", parent_id: "p_b2", path: "/DupB2/v2.mp4", name: "v2.mp4", size: 2000, hash: "h2", kind: "drive#file" },
+    ],
+  });
+
+  const cacheDb = createMemoryCacheDb();
+  await cacheDb.upsertFiles([
+    ...drive.folders.get("p_a1"),
+    ...drive.folders.get("p_b1"),
+    ...drive.folders.get("p_a2"),
+    ...drive.folders.get("p_b2"),
+  ]);
+
+  const pairs = [
+    { folderA: { parentId: "p_a1", path: "/KeepA1" }, folderB: { parentId: "p_b1", path: "/DupB1" } },
+    { folderA: { parentId: "p_a2", path: "/KeepA2" }, folderB: { parentId: "p_b2", path: "/DupB2" } },
+  ];
+
+  const res = await executeBatchExactBLive({
+    apiBase: drive.apiBase,
+    pairs,
+    mode: "merge",
+    trashEmptyFolders: false,
+    cacheDb,
+    fetchFn: drive.fetchFn,
+    getLocalStorage: () => drive.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+
+  assert.equal(res.status, "completed");
+  assert.equal(res.processedCount, 2);
+  assert.equal(res.skippedCount, 0);
+  assert.equal(res.errorCount, 0);
+  assert.deepEqual(res.movedIds, ["b1_u"]);
+  assert.deepEqual(res.quarantinedIds.sort(), ["b1_1", "b2_1"]);
+
+  // Combined receipt has all 3 items with their respective original_parent_id (p_b1 & p_b2)
+  const combinedReceipt = await cacheDb.getLatestReceipt();
+  assert.ok(combinedReceipt);
+  assert.equal(combinedReceipt.status, "completed");
+  assert.equal(combinedReceipt.items.length, 3);
+  assert.equal(combinedReceipt.items.find((i) => i.id === "b1_1").original_parent_id, "p_b1");
+  assert.equal(combinedReceipt.items.find((i) => i.id === "b1_u").original_parent_id, "p_b1");
+  assert.equal(combinedReceipt.items.find((i) => i.id === "b2_1").original_parent_id, "p_b2");
+
+  // 1-Click Undo restores all 3 files back to their original folders
+  const undoRes = await undoMoveReceipt({
+    apiBase: drive.apiBase,
+    receipt: combinedReceipt,
+    fetchFn: drive.fetchFn,
+    getLocalStorage: () => drive.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+  });
+  assert.equal(undoRes.restoredIds.length, 3);
+  assert.equal(drive.folders.get("p_b1").length, 2);
+  assert.equal(drive.folders.get("p_b2").length, 1);
+
+  // 2. Mid-batch Cancel after pair 1 completes -> pair 2 skipped/not started, pair 1 receipt preserved!
+  const driveCancel = createMockPikPakDrive({
+    p_a1: [
+      { id: "ca1", parent_id: "p_a1", path: "/CA1/v1.mp4", name: "v1.mp4", size: 1000, hash: "hc1", kind: "drive#file" },
+    ],
+    p_b1: [
+      { id: "cb1", parent_id: "p_b1", path: "/CB1/v1.mp4", name: "v1.mp4", size: 1000, hash: "hc1", kind: "drive#file" },
+    ],
+    p_a2: [
+      { id: "ca2", parent_id: "p_a2", path: "/CA2/v2.mp4", name: "v2.mp4", size: 2000, hash: "hc2", kind: "drive#file" },
+    ],
+    p_b2: [
+      { id: "cb2", parent_id: "p_b2", path: "/CB2/v2.mp4", name: "v2.mp4", size: 2000, hash: "hc2", kind: "drive#file" },
+    ],
+  });
+  const cacheDbCancel = createMemoryCacheDb();
+  const controller = createActionController();
+
+  const cancelRes = await executeBatchExactBLive({
+    apiBase: driveCancel.apiBase,
+    pairs: [
+      { folderA: { parentId: "p_a1", path: "/CA1" }, folderB: { parentId: "p_b1", path: "/CB1" } },
+      { folderA: { parentId: "p_a2", path: "/CA2" }, folderB: { parentId: "p_b2", path: "/CB2" } },
+    ],
+    mode: "merge",
+    cacheDb: cacheDbCancel,
+    controller,
+    fetchFn: driveCancel.fetchFn,
+    getLocalStorage: () => driveCancel.mockStorage,
+    getSessionStorage: () => null,
+    maxRetries: 0,
+    sleepFn: async () => {},
+    onStatus(msg) {
+      // Trigger cancel right as folder 2/2 is about to begin
+      if (msg.includes("folder 2/2")) {
+        controller.cancel();
+      }
+    },
+  });
+
+  assert.equal(cancelRes.cancelled, true);
+  assert.equal(cancelRes.status, "cancelled");
+  assert.equal(cancelRes.processedCount, 1);
+  assert.deepEqual(cancelRes.quarantinedIds, ["cb1"]);
+  // Folder 2/2 was never touched
+  assert.equal(driveCancel.folders.get("p_b2").length, 1);
+  // Receipt from pair 1 is preserved with partial_cancelled status
+  const partialReceipt = await cacheDbCancel.getLatestReceipt();
+  assert.ok(partialReceipt);
+  assert.equal(partialReceipt.status, "partial_cancelled");
+  assert.deepEqual(
+    partialReceipt.items.map((i) => i.id),
+    ["cb1"]
+  );
 });

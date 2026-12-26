@@ -744,3 +744,113 @@ export function areFolderMergePlansEqual(planA, planB) {
     areSortedStringArraysEqual(confA, confB)
   );
 }
+
+/**
+ * Pure planner for "Batch Clean 100% Folder B":
+ * - Qualifies cards where containment >= 0.999999, folderB.fileCount > 0, and
+ *   (sharedFilesB || []).length === folderB.fileCount (0 unique/unhashed cached files in B).
+ * - When `requireExactJaccard` is true, also requires jaccard >= 0.999999.
+ * - Excludes protected B, root "/" folders, quarantine folders, missing parentId,
+ *   self-pairs, and ancestor/descendant pairs.
+ * - Enforces anti-chain / keeper pinning via `pinnedKeepers` & `plannedSources`
+ *   so 3-folder chains/cycles (X==Y, Y==Z, X==Z) never delete all copies.
+ */
+export function buildBatchExactBPlan(
+  folderGroups,
+  {
+    protectedFolders = [],
+    quarantineFolderId = "",
+    quarantineFolderName = "_Duplicates_Review",
+    requireExactJaccard = false,
+  } = {}
+) {
+  const pairs = [];
+  let skippedProtected = 0;
+  let skippedChain = 0;
+  let skippedNot100 = 0;
+  let totalFiles = 0;
+  let totalBytes = 0;
+
+  const pinnedKeepers = new Set();
+  const plannedSources = new Set();
+
+  for (const fg of Array.isArray(folderGroups) ? folderGroups : []) {
+    if (!fg || typeof fg !== "object" || !fg.folderA || !fg.folderB) {
+      skippedNot100 += 1;
+      continue;
+    }
+
+    const fileCountB = Number(fg.folderB.fileCount) || 0;
+    const sharedBCount = Array.isArray(fg.sharedFilesB) ? fg.sharedFilesB.length : 0;
+    const containment = Number(fg.containment) || 0;
+    const jaccard = Number(fg.jaccard) || 0;
+
+    const qualifies100 =
+      containment >= 0.999999 &&
+      fileCountB > 0 &&
+      sharedBCount === fileCountB &&
+      (!requireExactJaccard || jaccard >= 0.999999);
+
+    if (!qualifies100) {
+      skippedNot100 += 1;
+      continue;
+    }
+
+    if (isPathProtected(fg.folderB.path, protectedFolders)) {
+      skippedProtected += 1;
+      continue;
+    }
+
+    const guard = validateFolderMergeTargets(fg.folderB, fg.folderA, {
+      protectedFolders,
+      quarantineFolderId,
+      quarantineFolderName,
+    });
+    if (!guard.ok) {
+      continue;
+    }
+
+    const keyA = guard.targetFolder.parentId || fg.folderA.key || guard.targetFolder.path;
+    const keyB = guard.sourceFolder.parentId || fg.folderB.key || guard.sourceFolder.path;
+
+    if (plannedSources.has(keyB) || pinnedKeepers.has(keyB) || plannedSources.has(keyA)) {
+      skippedChain += 1;
+      continue;
+    }
+
+    pinnedKeepers.add(keyA);
+    plannedSources.add(keyB);
+
+    const bytesB = Math.max(0, Number(fg.folderB.totalBytes) || 0);
+    pairs.push({
+      key: fg.key || `batch:${keyA}::${keyB}`,
+      folderGroup: fg,
+      folderA: {
+        ...fg.folderA,
+        parentId: guard.targetFolder.parentId,
+        path: guard.targetFolder.path,
+      },
+      folderB: {
+        ...fg.folderB,
+        parentId: guard.sourceFolder.parentId,
+        path: guard.sourceFolder.path,
+      },
+      fileCount: fileCountB,
+      totalBytes: bytesB,
+      containment,
+      jaccard,
+    });
+
+    totalFiles += fileCountB;
+    totalBytes += bytesB;
+  }
+
+  return {
+    pairs,
+    skippedProtected,
+    skippedChain,
+    skippedNot100,
+    totalFiles,
+    totalBytes,
+  };
+}

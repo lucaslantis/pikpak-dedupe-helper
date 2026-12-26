@@ -21,8 +21,8 @@ const OUT_FILE = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
 const USERSCRIPT_HEADER = `// ==UserScript==
 // @name         PikPak Dedupe Helper
 // @namespace    local.pikpak.dedupe.helper
-// @version      2.2.0
-// @description  Smart Video Deduplicator v2.2.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap (with Partial mode & live-verified Merge B->A / A->B), Protected Folders Whitelist, persistent Not a Duplicate (Dismiss Group), Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
+// @version      2.3.0
+// @description  Smart Video Deduplicator v2.3.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap (with Partial mode, live-verified Merge B->A / A->B, and Batch Clean 100% Folder B with anti-chain keeper pinning), Protected Folders Whitelist, persistent Not a Duplicate (Dismiss Group), Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
 // @match        https://mypikpak.com/*
 // @match        https://mypikpak.net/*
 // @match        https://pikpak.me/*

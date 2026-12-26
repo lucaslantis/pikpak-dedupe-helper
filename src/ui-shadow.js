@@ -10,6 +10,7 @@ import {
   normalizeFolderPath,
   normalizeProtectedFolderPrefix,
   validateFolderMergeTargets,
+  buildBatchExactBPlan,
 } from "./dedupe-folders.js";
 import { DHASH_PRESET_THRESHOLDS, DHASH_MAX_THRESHOLD } from "./dedupe-dhash.js";
 import { KEEP_ONE_RULES } from "./selection.js";
@@ -1056,6 +1057,8 @@ export function createShadowUI({
   onRequestTrash = () => {},
   onUndoMove = () => {},
   onDownloadReceipt = () => {},
+  onPauseAction = () => {},
+  onResumeAction = () => {},
   onCancelAction = () => {},
   onStartHashing = () => {},
   onPauseHashing = () => {},
@@ -1072,6 +1075,7 @@ export function createShadowUI({
   onSelectFolderOverlap = () => {},
   onRequestTrashFolder = () => {},
   onRequestMergeFolders = () => {},
+  onRequestBatchExactB = () => {},
   onPageChange = () => {},
 } = {}) {
   const host = doc.createElement("div");
@@ -1333,17 +1337,36 @@ export function createShadowUI({
   );
   folderSensitivitySelect.value = "preset";
 
+  let batchExactBEligibleCount = 0;
+  let isActionCurrentlyRunning = false;
+  let isActionCurrentlyPaused = false;
+
+  const batchExactBBtn = createEl(doc, "button", {
+    className: "ppd-btn ppd-btn-warn",
+    type: "button",
+    textContent: "Batch 100% Folder B (0)",
+    disabled: true,
+    title: "Live-verified batch clean for 100%-contained Folder B copies with anti-chain keeper pinning",
+    onClick: () =>
+      onRequestBatchExactB({
+        trashEmptyFolders: Boolean(trashEmptyFoldersCheckbox.checked),
+      }),
+  });
+
   const folderSensitivityBar = createEl(
     doc,
     "div",
     { className: "ppd-folder-sensitivity-bar collapsed" },
     [
-      createEl(doc, "span", {
-        className: "ppd-label",
-        textContent:
-          "Folder Overlap Sensitivity (applies to Folders tab only; leaves global file preset unchanged):",
-      }),
-      folderSensitivitySelect,
+      createEl(doc, "div", { className: "ppd-row" }, [
+        createEl(doc, "span", {
+          className: "ppd-label",
+          textContent:
+            "Folder Overlap Sensitivity (applies to Folders tab only; leaves global file preset unchanged):",
+        }),
+        folderSensitivitySelect,
+      ]),
+      batchExactBBtn,
     ]
   );
 
@@ -1635,6 +1658,20 @@ export function createShadowUI({
       onRequestTrash({ trashEmptyFolders: Boolean(trashEmptyFoldersCheckbox.checked) }),
   });
 
+  const pauseActionBtn = createEl(doc, "button", {
+    className: "ppd-btn",
+    type: "button",
+    textContent: "Pause Action",
+    disabled: true,
+    onClick: () => {
+      if (isActionCurrentlyPaused) {
+        onResumeAction();
+      } else {
+        onPauseAction();
+      }
+    },
+  });
+
   const cancelActionBtn = createEl(doc, "button", {
     className: "ppd-btn ppd-btn-danger",
     type: "button",
@@ -1791,6 +1828,11 @@ export function createShadowUI({
     sharedFiles = [],
     side = "B",
     plan = null,
+    pageFolderGroups = [],
+    allFolderGroups = [],
+    protectedFolders = [],
+    quarantineFolderId = "",
+    quarantineFolderName = "_Duplicates_Review",
     trashEmptyFolders = false,
     staleWarning = "",
     title = "",
@@ -1811,7 +1853,171 @@ export function createShadowUI({
     let resolvedProceedClass = proceedClass || "ppd-btn ppd-btn-danger";
     let resolvedBlocked = Boolean(lockBlocked);
 
-    if (mode === "trash-folder" && folder) {
+    if (mode === "batch-exact-b") {
+      resolvedTitle = title || "Batch Clean 100% Folder B";
+      resolvedSummary =
+        summary ||
+        "Live-verified batch cleanup for 100%-contained Folder B copies. Anti-chain keeper pinning guarantees every kept Folder A is protected from deletion across overlapping chains.";
+
+      const scopeSelectModal = createEl(doc, "select", { className: "ppd-select" }, [
+        createEl(doc, "option", { value: "page", textContent: "This Page only" }),
+        createEl(doc, "option", { value: "all", textContent: "All Filtered Folders" }),
+      ]);
+      scopeSelectModal.value = "page";
+
+      const exactnessSelectModal = createEl(doc, "select", { className: "ppd-select" }, [
+        createEl(doc, "option", {
+          value: "contained",
+          textContent: "100% Contained B (all files in B exist in A)",
+        }),
+        createEl(doc, "option", {
+          value: "identical",
+          textContent: "100% Identical only (Jaccard 100%)",
+        }),
+      ]);
+      exactnessSelectModal.value = "contained";
+
+      const actionModeSelectModal = createEl(doc, "select", { className: "ppd-select" }, [
+        createEl(doc, "option", {
+          value: "merge",
+          textContent: "Merge / Quarantine B -> A (Undoable — recommended)",
+        }),
+        createEl(doc, "option", {
+          value: "trash",
+          textContent: "Trash Whole Folder B (Fast — live-verified 100% only)",
+        }),
+      ]);
+      actionModeSelectModal.value = "merge";
+
+      const summaryCountsWrap = createEl(doc, "div", { className: "ppd-confirm-counts" });
+      const pairListWrap = createEl(doc, "div", { className: "ppd-confirm-file-list" });
+      const pairListSection = createEl(doc, "div", { className: "ppd-confirm-file-section" }, [
+        createEl(doc, "span", { className: "ppd-label", textContent: "Planned Folder B -> Folder A Pairs" }),
+        pairListWrap,
+      ]);
+
+      confirmPreviewBox.appendChild(
+        createEl(doc, "div", { className: "ppd-row" }, [
+          createEl(doc, "div", { className: "ppd-field" }, [
+            createEl(doc, "label", { className: "ppd-label", textContent: "Scope" }),
+            scopeSelectModal,
+          ]),
+          createEl(doc, "div", { className: "ppd-field" }, [
+            createEl(doc, "label", { className: "ppd-label", textContent: "Exactness" }),
+            exactnessSelectModal,
+          ]),
+        ])
+      );
+      confirmPreviewBox.appendChild(
+        createEl(doc, "div", { className: "ppd-field" }, [
+          createEl(doc, "label", { className: "ppd-label", textContent: "Action Mode" }),
+          actionModeSelectModal,
+        ])
+      );
+      confirmPreviewBox.appendChild(summaryCountsWrap);
+      confirmPreviewBox.appendChild(pairListSection);
+      confirmPreviewBox.classList.add("visible");
+
+      let currentBatchPlan = null;
+
+      function refreshBatchPreview() {
+        const scope = scopeSelectModal.value === "all" ? "all" : "page";
+        const requireExactJaccard = exactnessSelectModal.value === "identical";
+        const actionMode = actionModeSelectModal.value === "trash" ? "trash" : "merge";
+        const sourceGroups = scope === "all" ? allFolderGroups : pageFolderGroups;
+
+        currentBatchPlan = buildBatchExactBPlan(sourceGroups, {
+          protectedFolders,
+          quarantineFolderId,
+          quarantineFolderName,
+          requireExactJaccard,
+        });
+
+        while (summaryCountsWrap.firstChild) {
+          summaryCountsWrap.removeChild(summaryCountsWrap.firstChild);
+        }
+        summaryCountsWrap.appendChild(
+          createEl(doc, "span", {
+            className: "ppd-badge ppd-badge-recoverable",
+            textContent: `Pairs: ${currentBatchPlan.pairs.length} • Files: ${currentBatchPlan.totalFiles} • Recoverable: ${formatByteSize(currentBatchPlan.totalBytes)}`,
+          })
+        );
+        summaryCountsWrap.appendChild(
+          createEl(doc, "span", {
+            className: "ppd-badge",
+            textContent: `Skipped chain: ${currentBatchPlan.skippedChain}`,
+          })
+        );
+        summaryCountsWrap.appendChild(
+          createEl(doc, "span", {
+            className: "ppd-badge",
+            textContent: `Skipped protected: ${currentBatchPlan.skippedProtected}`,
+          })
+        );
+
+        while (pairListWrap.firstChild) {
+          pairListWrap.removeChild(pairListWrap.firstChild);
+        }
+        if (currentBatchPlan.pairs.length === 0) {
+          pairListWrap.appendChild(
+            createEl(doc, "div", {
+              textContent: "No eligible 100% Folder B pairs match the selected scope and exactness.",
+            })
+          );
+        } else {
+          for (const p of currentBatchPlan.pairs) {
+            pairListWrap.appendChild(
+              createEl(doc, "div", {
+                textContent: `${p.folderB.path} -> ${p.folderA.path} (${p.fileCount} files, ${formatByteSize(p.totalBytes)})`,
+              })
+            );
+          }
+        }
+
+        const modeNote =
+          actionMode === "trash"
+            ? "Fast Trash Mode: Each Folder B is live-verified before trashing. Any Folder B with live subfolders or any live file missing an exact hash+size match in Folder A is automatically skipped."
+            : trashEmptyFolders
+            ? "Undoable Merge Mode: Moves any live unique files to A, quarantines 100% shared files into ONE combined 1-Click Undo receipt, skips pairs with live filename conflicts, and trashes Folder B only if live-verified completely empty."
+            : "Undoable Merge Mode: Moves any live unique files to A, quarantines 100% shared files into ONE combined 1-Click Undo receipt, and skips pairs with live filename conflicts (empty Folder B containers are kept while 'Trash empty folders' is OFF).";
+
+        confirmNote.textContent = modeNote;
+        confirmNote.classList.add("visible");
+
+        const hasPairs = currentBatchPlan.pairs.length > 0;
+        confirmProceedBtn.disabled = !hasPairs;
+        confirmProceedBtn.className =
+          actionMode === "trash" ? "ppd-btn ppd-btn-danger" : "ppd-btn ppd-btn-primary";
+        confirmProceedBtn.textContent =
+          actionMode === "trash"
+            ? `Trash ${currentBatchPlan.pairs.length} Folder(s) B`
+            : `Merge / Quarantine ${currentBatchPlan.pairs.length} Folder(s) B`;
+        confirmCallback = hasPairs
+          ? () => {
+              if (typeof onConfirm === "function") {
+                onConfirm({
+                  plan: currentBatchPlan,
+                  mode: actionMode,
+                  scope,
+                  requireExactJaccard,
+                });
+              }
+            }
+          : null;
+      }
+
+      scopeSelectModal.addEventListener("change", refreshBatchPreview);
+      exactnessSelectModal.addEventListener("change", refreshBatchPreview);
+      actionModeSelectModal.addEventListener("change", refreshBatchPreview);
+
+      confirmTitle.textContent = resolvedTitle;
+      confirmSummary.textContent = resolvedSummary;
+      confirmLockAlert.textContent = "";
+      confirmLockAlert.classList.remove("visible");
+      refreshBatchPreview();
+      confirmOverlay.classList.add("open");
+      return;
+    } else if (mode === "trash-folder" && folder) {
       const sideLabel = side === "A" ? "Folder A" : "Folder B";
       const totalFiles = Math.max(0, Number(folder.fileCount) || 0);
       const sharedCount = Array.isArray(sharedFiles) ? sharedFiles.length : 0;
@@ -2116,7 +2322,7 @@ export function createShadowUI({
   const modal = createEl(doc, "div", { className: "ppd-modal" }, [
     createEl(doc, "div", { className: "ppd-header" }, [
       createEl(doc, "div", { className: "ppd-title-wrap" }, [
-        createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.2" }),
+        createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.3" }),
         cachedBadge,
         recoverableBadge,
         selectedBadge,
@@ -2176,6 +2382,7 @@ export function createShadowUI({
           trashEmptyFoldersToggle,
           undoMoveBtn,
           downloadReceiptBtn,
+          pauseActionBtn,
           cancelActionBtn,
           toggleProtectedBtn,
           toggleDismissedBtn,
@@ -2246,13 +2453,24 @@ export function createShadowUI({
     cancelBtn.disabled = !active;
   }
 
-  function setActionRunning(running) {
-    cancelActionBtn.disabled = !running;
-    if (running) {
+  function setActionRunning(running, { paused = false } = {}) {
+    isActionCurrentlyRunning = Boolean(running);
+    isActionCurrentlyPaused = Boolean(running && paused);
+    cancelActionBtn.disabled = !isActionCurrentlyRunning;
+    pauseActionBtn.disabled = !isActionCurrentlyRunning;
+    pauseActionBtn.textContent = isActionCurrentlyPaused ? "Resume Action" : "Pause Action";
+    batchExactBBtn.disabled = isActionCurrentlyRunning || batchExactBEligibleCount <= 0;
+    if (isActionCurrentlyRunning) {
       quarantineBtn.disabled = true;
       trashBtn.disabled = true;
       undoMoveBtn.disabled = true;
     }
+  }
+
+  function setBatchExactBCount(count = 0, { actionRunning = isActionCurrentlyRunning } = {}) {
+    batchExactBEligibleCount = Math.max(0, Number(count) || 0);
+    batchExactBBtn.textContent = `Batch 100% Folder B (${batchExactBEligibleCount})`;
+    batchExactBBtn.disabled = Boolean(actionRunning) || batchExactBEligibleCount <= 0;
   }
 
   function showAuthPause(message) {
@@ -2960,6 +3178,7 @@ export function createShadowUI({
     setHashState,
     setHashProgress,
     setActionRunning,
+    setBatchExactBCount,
     showAuthPause,
     hideAuthPause,
     setCacheCount,

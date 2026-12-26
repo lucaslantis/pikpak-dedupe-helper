@@ -1,4 +1,4 @@
-# PikPak Smart Video Deduplicator (`v2.2.0`) — User Manual
+# PikPak Smart Video Deduplicator (`v2.3.0`) — User Manual
 
 A quick, practical guide to installing, scanning, reviewing, and safely cleaning duplicate videos on PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`).
 
@@ -12,7 +12,7 @@ A quick, practical guide to installing, scanning, reviewing, and safely cleaning
    - https://raw.githubusercontent.com/lucaslantis/pikpak-dedupe-helper/main/dist/pikpak-dedupe-helper.user.js
 4. Click **Install** in the Tampermonkey prompt. *(Fallback: open Tampermonkey Dashboard → **Create a new script**, paste `dist/pikpak-dedupe-helper.user.js`, and press `Ctrl+S`.)*
 5. Sign in to `https://mypikpak.com`, `https://mypikpak.net`, or `https://pikpak.me`.
-6. Click the floating **PikPak Dedupe** button in the bottom-right corner to open **PikPak Smart Dedupe v2.2**.
+6. Click the floating **PikPak Dedupe** button in the bottom-right corner to open **PikPak Smart Dedupe v2.3**.
 
 > **Note:** On first visual thumbnail scan, Tampermonkey may ask permission for `@connect *` so the script can read PikPak thumbnail CDN images anonymously (zero auth headers sent).
 
@@ -98,11 +98,14 @@ Choose a rule from the dropdown before clicking **Auto-Select Exact (T1)** or **
 
 - If *every* copy in any duplicate group is selected, the confirmation dialog blocks the action, highlights offending cards in red with **ALL COPIES SELECTED (BLOCKED)**, and disables the confirm button until at least one copy is unchecked.
 
-### Safe Folder Merge (`Merge B -> A` / `Merge A -> B`)
+### Safe Folder Merge (`Merge B -> A` / `Merge A -> B`) & Batch 100% Folder B
 
 - On the **Folders** tab, switch **Folder Overlap Sensitivity** to **Partial (>=25%, >=3 shared)** to surface partially overlapping series folders (e.g., Episodes 1–20 vs. Episodes 10–30) without changing your global file preset.
 - Click **Merge B -> A** or **Merge A -> B** to preview direct child files classified into **Move to target** (unique files, including unhashed files/subtitles), **Quarantine shared** (exact `hash + size` duplicates), and **Conflicts** (same filename case-insensitively with different content — always left untouched in source, never overwritten or renamed). Subfolders are never moved or trashed.
 - Before moving anything, the script re-lists both folders live and aborts for reconfirmation if folder contents changed. Unique files are moved and live-verified in target before any duplicates are quarantined, and both steps share a single **1-Click Undo Move** receipt. If **Trash empty folders after Delete** is checked, the source folder is trashed only when live-verified completely empty (0 files and 0 subfolders).
+- **Batch 100% Folder B (N)** (Folders tab toolbar): Processes multiple 100%-contained Folder B copies sequentially with **anti-chain keeper pinning** (prevents 3-folder chains/cycles from deleting all copies), **Scope** (`This Page only` / `All Filtered Folders`), **Exactness** (`100% Contained B` / `100% Identical only`), and **Pause Action** / **Cancel Action** controls:
+  - **Merge / Quarantine B -> A (Undoable — recommended)**: Re-lists A & B live, skips pairs with live conflicts, appends all moved/quarantined items across completed pairs into **one combined 1-Click Undo receipt**, and trashes empty Folder B only if **Trash empty folders** is ON and live-verified empty.
+  - **Trash Whole Folder B (Fast — live-verified 100% only)**: Re-lists A & B live, automatically skips any Folder B with live subfolders or any live file missing an exact `hash + size` match in A, and trashes only provably 100%-redundant Folder B containers.
 
 ### Quarantine vs. Move to Trash (Plus Quick Preview)
 

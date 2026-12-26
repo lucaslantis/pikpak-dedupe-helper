@@ -406,12 +406,12 @@ test("partial batchMove cancel records only actually moved IDs and 1-Click Undo 
   ]);
 });
 
-test("built v2.2.0 bundle preserves @version 2.2.0 and strict security constraints", () => {
+test("built v2.3.0 bundle preserves @version 2.3.0 and strict security constraints", () => {
   const distPath = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
   assert.ok(fs.existsSync(distPath), "dist/pikpak-dedupe-helper.user.js must exist");
   const src = fs.readFileSync(distPath, "utf8");
 
-  assert.match(src, /^\/\/ @version\s+2\.2\.0$/m);
+  assert.match(src, /^\/\/ @version\s+2\.3\.0$/m);
   assert.match(src, /^\/\/ @grant\s+GM_xmlhttpRequest$/m);
   assert.match(src, /^\/\/ @connect\s+\*$/m);
   assert.doesNotMatch(src, /innerHTML/);
