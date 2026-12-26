@@ -911,6 +911,85 @@ const SHADOW_STYLES = `
 .ppd-preview-retry.visible {
   display: inline-block;
 }
+.ppd-empty-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(5, 8, 14, 0.8);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 18;
+}
+.ppd-empty-overlay.open {
+  display: flex;
+}
+.ppd-empty-dialog {
+  width: 720px;
+  max-width: 100%;
+  max-height: 86vh;
+  background: #161b22;
+  border: 1px solid #30363d;
+  border-radius: 10px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.7);
+}
+.ppd-empty-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ppd-empty-progress {
+  font-size: 12px;
+  color: #8b949e;
+  background: #0d1117;
+  border: 1px solid #21262d;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.ppd-empty-list {
+  flex: 1 1 auto;
+  min-height: 160px;
+  max-height: 46vh;
+  overflow-y: auto;
+  background: #0d1117;
+  border: 1px solid #21262d;
+  border-radius: 6px;
+}
+.ppd-empty-row {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #21262d;
+}
+.ppd-empty-row:last-child {
+  border-bottom: none;
+}
+.ppd-empty-row.selected {
+  background: rgba(248, 81, 73, 0.08);
+}
+.ppd-empty-row-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ppd-empty-path {
+  font-size: 12px;
+  font-weight: 600;
+  color: #e6edf3;
+  word-break: break-all;
+}
+.ppd-empty-meta {
+  font-size: 11px;
+  color: #8b949e;
+}
 @media (max-width: 720px) {
   .ppd-launcher {
     right: 12px;
@@ -1076,6 +1155,14 @@ export function createShadowUI({
   onRequestTrashFolder = () => {},
   onRequestMergeFolders = () => {},
   onRequestBatchExactB = () => {},
+  onAutoDownloadReceiptChange = () => {},
+  onStartEmptyFoldersScan = () => {},
+  onPauseEmptyFoldersScan = () => {},
+  onResumeEmptyFoldersScan = () => {},
+  onCancelEmptyFoldersScan = () => {},
+  onProtectEmptyFolder = () => {},
+  onRequestTrashEmptyFolders = () => {},
+  onCloseEmptyFolders = () => {},
   onPageChange = () => {},
 } = {}) {
   const host = doc.createElement("div");
@@ -1234,6 +1321,20 @@ export function createShadowUI({
     textContent: "Clear Cache",
     onClick: () => onClearCache(),
   });
+  const checkEmptyFoldersBtn = createEl(doc, "button", {
+    className: "ppd-btn",
+    type: "button",
+    textContent: "Check Empty Folders",
+    title: "Live-scan the selected scope for empty folders and empty folder trees",
+    onClick: () => {
+      onStartEmptyFoldersScan({
+        scope: scopeSelect.value,
+        folderId: folderIdInput.value.trim(),
+        concurrency: Number(concurrencySelect.value),
+        delayMs: Math.max(0, Number(delayInput.value) || 0),
+      });
+    },
+  });
 
   const scanBody = createEl(doc, "div", { className: "ppd-scan-body" }, [
     createEl(doc, "div", { className: "ppd-row" }, [
@@ -1262,6 +1363,7 @@ export function createShadowUI({
       exportBtn,
       importBtn,
       clearCacheBtn,
+      checkEmptyFoldersBtn,
       importInput,
     ]),
     createEl(doc, "div", { className: "ppd-stats" }, [
@@ -1632,6 +1734,23 @@ export function createShadowUI({
     disabled: true,
     onClick: () => onDownloadReceipt(),
   });
+
+  const autoDownloadReceiptCheckbox = createEl(doc, "input", {
+    type: "checkbox",
+    checked: false,
+    onChange: () => onAutoDownloadReceiptChange(Boolean(autoDownloadReceiptCheckbox.checked)),
+  });
+
+  const autoDownloadReceiptToggle = createEl(
+    doc,
+    "label",
+    {
+      className: "ppd-check-label",
+      title:
+        "When enabled, automatically downloads the Undo Receipt JSON file after Quarantine, Merge, or Batch Merge (receipts are always saved to IndexedDB)",
+    },
+    [autoDownloadReceiptCheckbox, "Auto-download Receipt JSON"]
+  );
 
   const trashEmptyFoldersCheckbox = createEl(doc, "input", {
     type: "checkbox",
@@ -2305,8 +2424,262 @@ export function createShadowUI({
     ]
   );
 
+  // Empty Folders Live Scanner Modal
+  let emptyFoldersCandidates = [];
+  const emptyFoldersSelectedIds = new Set();
+  let emptyFoldersScanState = "idle"; // idle | running | paused | paused-auth | cancelled | completed | error
+  let isScanCurrentlyActive = false;
+
+  const emptyFoldersProgressText = createEl(doc, "div", {
+    className: "ppd-empty-progress",
+    textContent: "Folders checked: 0 • Empty found: 0",
+  });
+  const emptyFoldersPauseBtn = createEl(doc, "button", {
+    className: "ppd-btn",
+    type: "button",
+    textContent: "Pause",
+    disabled: true,
+    onClick: () => onPauseEmptyFoldersScan(),
+  });
+  const emptyFoldersResumeBtn = createEl(doc, "button", {
+    className: "ppd-btn",
+    type: "button",
+    textContent: "Resume",
+    disabled: true,
+    onClick: () => onResumeEmptyFoldersScan(),
+  });
+  const emptyFoldersCancelBtn = createEl(doc, "button", {
+    className: "ppd-btn ppd-btn-danger",
+    type: "button",
+    textContent: "Cancel",
+    disabled: true,
+    onClick: () => onCancelEmptyFoldersScan(),
+  });
+  const emptyFoldersTopmostCheckbox = createEl(doc, "input", {
+    type: "checkbox",
+    checked: true,
+    onChange: () => renderEmptyFoldersList(),
+  });
+  const emptyFoldersTopmostToggle = createEl(
+    doc,
+    "label",
+    {
+      className: "ppd-check-label",
+      title: "Show only topmost empty folders so trashing a parent cleans its empty subfolders in one call",
+    },
+    [emptyFoldersTopmostCheckbox, "Topmost empty folders only"]
+  );
+  const emptyFoldersSelectAllBtn = createEl(doc, "button", {
+    className: "ppd-btn",
+    type: "button",
+    textContent: "Select All",
+    disabled: true,
+    onClick: () => {
+      for (const c of getVisibleEmptyCandidates()) {
+        emptyFoldersSelectedIds.add(c.id);
+      }
+      renderEmptyFoldersList();
+    },
+  });
+  const emptyFoldersClearBtn = createEl(doc, "button", {
+    className: "ppd-btn",
+    type: "button",
+    textContent: "Clear",
+    disabled: true,
+    onClick: () => {
+      emptyFoldersSelectedIds.clear();
+      renderEmptyFoldersList();
+    },
+  });
+  const emptyFoldersTrashBtn = createEl(doc, "button", {
+    className: "ppd-btn ppd-btn-danger",
+    type: "button",
+    textContent: "Trash Selected Empty Folders (0)",
+    disabled: true,
+    onClick: () => {
+      const selected = getVisibleEmptyCandidates().filter((c) => emptyFoldersSelectedIds.has(c.id));
+      if (selected.length === 0) return;
+      onRequestTrashEmptyFolders(selected);
+    },
+  });
+  const emptyFoldersListEl = createEl(doc, "div", { className: "ppd-empty-list" }, [
+    createEl(doc, "div", {
+      className: "ppd-empty",
+      textContent: "Ready to scan for empty folders.",
+    }),
+  ]);
+  const emptyFoldersCloseBtn = createEl(doc, "button", {
+    className: "ppd-close",
+    type: "button",
+    title: "Close",
+    textContent: "×",
+    onClick: () => {
+      closeEmptyFoldersModal();
+      onCloseEmptyFolders();
+    },
+  });
+  const emptyFoldersOverlay = createEl(doc, "div", { className: "ppd-empty-overlay" }, [
+    createEl(doc, "div", { className: "ppd-empty-dialog" }, [
+      createEl(doc, "div", { className: "ppd-empty-header" }, [
+        createEl(doc, "h3", { className: "ppd-confirm-title", textContent: "Empty Folders" }),
+        emptyFoldersCloseBtn,
+      ]),
+      emptyFoldersProgressText,
+      createEl(doc, "div", { className: "ppd-row" }, [
+        emptyFoldersPauseBtn,
+        emptyFoldersResumeBtn,
+        emptyFoldersCancelBtn,
+        emptyFoldersTopmostToggle,
+      ]),
+      createEl(doc, "div", { className: "ppd-row" }, [
+        emptyFoldersSelectAllBtn,
+        emptyFoldersClearBtn,
+        emptyFoldersTrashBtn,
+      ]),
+      emptyFoldersListEl,
+    ]),
+  ]);
+
+  function getVisibleEmptyCandidates() {
+    const topmostOnly = Boolean(emptyFoldersTopmostCheckbox.checked);
+    return topmostOnly
+      ? emptyFoldersCandidates.filter((c) => c && c.isTopmostEmpty)
+      : emptyFoldersCandidates.slice();
+  }
+
+  function syncEmptyFoldersActionButtons() {
+    const scanning =
+      emptyFoldersScanState === "running" ||
+      emptyFoldersScanState === "paused" ||
+      emptyFoldersScanState === "paused-auth";
+    const visible = getVisibleEmptyCandidates();
+    let selectedVisibleCount = 0;
+    for (const c of visible) {
+      if (emptyFoldersSelectedIds.has(c.id)) selectedVisibleCount += 1;
+    }
+    emptyFoldersSelectAllBtn.disabled = scanning || isActionCurrentlyRunning || visible.length === 0;
+    emptyFoldersClearBtn.disabled = scanning || isActionCurrentlyRunning || selectedVisibleCount === 0;
+    emptyFoldersTrashBtn.textContent = `Trash Selected Empty Folders (${selectedVisibleCount})`;
+    emptyFoldersTrashBtn.disabled = scanning || isActionCurrentlyRunning || selectedVisibleCount === 0;
+  }
+
+  function syncCheckEmptyFoldersBtnState() {
+    const emptyScanActive =
+      emptyFoldersScanState === "running" ||
+      emptyFoldersScanState === "paused" ||
+      emptyFoldersScanState === "paused-auth";
+    checkEmptyFoldersBtn.disabled =
+      isScanCurrentlyActive || isActionCurrentlyRunning || emptyScanActive;
+  }
+
+  function renderEmptyFoldersList() {
+    while (emptyFoldersListEl.firstChild) {
+      emptyFoldersListEl.removeChild(emptyFoldersListEl.firstChild);
+    }
+
+    const visible = getVisibleEmptyCandidates();
+    if (visible.length === 0) {
+      const msg =
+        emptyFoldersScanState === "running" ||
+        emptyFoldersScanState === "paused" ||
+        emptyFoldersScanState === "paused-auth"
+          ? "Scanning folders live..."
+          : emptyFoldersCandidates.length > 0
+          ? "No topmost empty folders match the current filter."
+          : "No empty folders found.";
+      emptyFoldersListEl.appendChild(createEl(doc, "div", { className: "ppd-empty", textContent: msg }));
+      syncEmptyFoldersActionButtons();
+      return;
+    }
+
+    const frag = doc.createDocumentFragment();
+    for (const cand of visible) {
+      const checked = emptyFoldersSelectedIds.has(cand.id);
+      const cb = createEl(doc, "input", {
+        type: "checkbox",
+        checked,
+        onChange: () => {
+          if (cb.checked) {
+            emptyFoldersSelectedIds.add(cand.id);
+          } else {
+            emptyFoldersSelectedIds.delete(cand.id);
+          }
+          row.classList.toggle("selected", Boolean(cb.checked));
+          syncEmptyFoldersActionButtons();
+        },
+      });
+      const detailText =
+        cand.emptyKind === "subtree"
+          ? `empty tree: ${cand.emptySubfolderCount} subfolder${cand.emptySubfolderCount === 1 ? "" : "s"}`
+          : "0 items";
+      const protectBtn = createEl(doc, "button", {
+        className: "ppd-btn ppd-btn-sm",
+        type: "button",
+        textContent: "Protect",
+        onClick: () => onProtectEmptyFolder(cand.path),
+      });
+      const row = createEl(
+        doc,
+        "div",
+        { className: `ppd-empty-row${checked ? " selected" : ""}` },
+        [
+          cb,
+          createEl(doc, "div", { className: "ppd-empty-row-main" }, [
+            createEl(doc, "div", { className: "ppd-empty-path", textContent: cand.path }),
+            createEl(doc, "div", { className: "ppd-empty-meta", textContent: detailText }),
+          ]),
+          protectBtn,
+        ]
+      );
+      frag.appendChild(row);
+    }
+    emptyFoldersListEl.appendChild(frag);
+    syncEmptyFoldersActionButtons();
+  }
+
+  function openEmptyFoldersModal() {
+    emptyFoldersOverlay.classList.add("open");
+    renderEmptyFoldersList();
+  }
+
+  function closeEmptyFoldersModal() {
+    emptyFoldersOverlay.classList.remove("open");
+  }
+
+  function setEmptyFoldersState(state) {
+    emptyFoldersScanState = state || "idle";
+    const running = emptyFoldersScanState === "running";
+    const paused = emptyFoldersScanState === "paused" || emptyFoldersScanState === "paused-auth";
+    const active = running || paused;
+
+    emptyFoldersPauseBtn.disabled = !running;
+    emptyFoldersResumeBtn.disabled = !paused;
+    emptyFoldersCancelBtn.disabled = !active;
+    syncCheckEmptyFoldersBtnState();
+    syncEmptyFoldersActionButtons();
+  }
+
+  function setEmptyFoldersProgress({ foldersChecked = 0, emptyFound = 0, statusNote = "" } = {}) {
+    const suffix = statusNote ? ` • ${statusNote}` : "";
+    emptyFoldersProgressText.textContent = `Folders checked: ${foldersChecked} • Empty found: ${emptyFound}${suffix}`;
+  }
+
+  function setEmptyFoldersCandidates(candidates = [], { preserveSelection = true } = {}) {
+    emptyFoldersCandidates = Array.isArray(candidates) ? candidates.slice() : [];
+    const validIds = new Set(emptyFoldersCandidates.map((c) => c.id));
+    if (!preserveSelection) {
+      emptyFoldersSelectedIds.clear();
+    } else {
+      for (const id of Array.from(emptyFoldersSelectedIds)) {
+        if (!validIds.has(id)) emptyFoldersSelectedIds.delete(id);
+      }
+    }
+    renderEmptyFoldersList();
+  }
+
   const closeModal = () => {
     closePreviewModal();
+    closeEmptyFoldersModal();
     backdrop.classList.remove("open");
   };
   const openModal = () => backdrop.classList.add("open");
@@ -2322,7 +2695,7 @@ export function createShadowUI({
   const modal = createEl(doc, "div", { className: "ppd-modal" }, [
     createEl(doc, "div", { className: "ppd-header" }, [
       createEl(doc, "div", { className: "ppd-title-wrap" }, [
-        createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.3" }),
+        createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.4" }),
         cachedBadge,
         recoverableBadge,
         selectedBadge,
@@ -2382,6 +2755,7 @@ export function createShadowUI({
           trashEmptyFoldersToggle,
           undoMoveBtn,
           downloadReceiptBtn,
+          autoDownloadReceiptToggle,
           pauseActionBtn,
           cancelActionBtn,
           toggleProtectedBtn,
@@ -2394,6 +2768,7 @@ export function createShadowUI({
       ]),
       groupsContainer,
     ]),
+    emptyFoldersOverlay,
     confirmOverlay,
     previewOverlay,
   ]);
@@ -2441,6 +2816,7 @@ export function createShadowUI({
     const running = state === "running";
     const paused = state === "paused" || state === "paused-auth";
     const active = running || paused;
+    isScanCurrentlyActive = active;
 
     startBtn.disabled = active;
     scopeSelect.disabled = active;
@@ -2451,6 +2827,7 @@ export function createShadowUI({
     pauseBtn.disabled = !running;
     resumeBtn.disabled = !paused;
     cancelBtn.disabled = !active;
+    syncCheckEmptyFoldersBtnState();
   }
 
   function setActionRunning(running, { paused = false } = {}) {
@@ -2465,6 +2842,8 @@ export function createShadowUI({
       trashBtn.disabled = true;
       undoMoveBtn.disabled = true;
     }
+    syncCheckEmptyFoldersBtnState();
+    syncEmptyFoldersActionButtons();
   }
 
   function setBatchExactBCount(count = 0, { actionRunning = isActionCurrentlyRunning } = {}) {
@@ -3195,5 +3574,14 @@ export function createShadowUI({
     openPreviewModal,
     setPreviewDetail,
     closePreviewModal,
+    isAutoDownloadReceiptEnabled: () => Boolean(autoDownloadReceiptCheckbox.checked),
+    setAutoDownloadReceiptEnabled: (val) => {
+      autoDownloadReceiptCheckbox.checked = Boolean(val);
+    },
+    openEmptyFoldersModal,
+    closeEmptyFoldersModal,
+    setEmptyFoldersState,
+    setEmptyFoldersProgress,
+    setEmptyFoldersCandidates,
   };
 }

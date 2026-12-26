@@ -451,12 +451,12 @@ test("duration-windowed visual grouping scales cleanly across 2,500+ videos", ()
   assert.ok(elapsed < 1000, `Expected duration-windowed 2500-video clustering < 1000ms, took ${elapsed}ms`);
 });
 
-test("static v2.3.0 bundle enforces @version 2.3.0, GET-only anonymous GM_xmlhttpRequest with zero auth headers, zero innerHTML, zero batchDelete", () => {
+test("static v2.4.0 bundle enforces @version 2.4.0, GET-only anonymous GM_xmlhttpRequest with zero auth headers, zero innerHTML, zero batchDelete", () => {
   const distPath = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
   assert.ok(fs.existsSync(distPath), "dist/pikpak-dedupe-helper.user.js must exist");
   const distSrc = fs.readFileSync(distPath, "utf8");
 
-  assert.match(distSrc, /^\/\/ @version\s+2\.3\.0$/m);
+  assert.match(distSrc, /^\/\/ @version\s+2\.4\.0$/m);
   assert.match(distSrc, /^\/\/ @grant\s+GM_xmlhttpRequest$/m);
   assert.match(distSrc, /^\/\/ @connect\s+\*$/m);
   assert.doesNotMatch(distSrc, /innerHTML/);

@@ -802,7 +802,7 @@ export function chunkIdList(ids, chunkSize = DEFAULT_BATCH_CHUNK_SIZE) {
 
 export function createActionController() {
   const abortController = new AbortController();
-  let state = "running"; // running | paused-auth | cancelled
+  let state = "running"; // running | paused | paused-auth | cancelled
   let waiters = [];
 
   function flushWaiters() {
@@ -816,11 +816,14 @@ export function createActionController() {
     getState() {
       return state;
     },
+    pause() {
+      if (state === "running") state = "paused";
+    },
     pauseForAuth() {
       if (state !== "cancelled") state = "paused-auth";
     },
     resume() {
-      if (state === "paused-auth") {
+      if (state === "paused" || state === "paused-auth") {
         state = "running";
         flushWaiters();
       }
@@ -831,7 +834,7 @@ export function createActionController() {
       flushWaiters();
     },
     async waitWhilePaused() {
-      while (state === "paused-auth") {
+      while (state === "paused" || state === "paused-auth") {
         if (abortController.signal.aborted) throw makeCrawlAbortError();
         await new Promise((resolve) => {
           waiters.push(resolve);
@@ -1785,4 +1788,248 @@ export async function listFolderChildrenLive(options = {}) {
     hasSubfolders: subfolders.length > 0,
     nonTrashedCount: seenNonTrashedIds.size,
   };
+}
+
+/**
+ * Recursively scans folders live via PikPak API using `filters={"trashed":{"eq":false}}`
+ * (omitting PHASE_TYPE_COMPLETE so pending/downloading items still count as non-empty).
+ * Reuses dynamic auth-reader, 429/5xx backoff, auth-pause, and Pause/Cancel controller.
+ * Returns an array of completed visited folder nodes:
+ *   `{ id, parentId, path, directFileCount, childFolderIds }`.
+ */
+export async function scanEmptyFoldersLive({
+  apiBase,
+  rootParentId = "",
+  rootPath = "/",
+  concurrency = DEFAULT_CONCURRENCY,
+  delayMs = DEFAULT_CRAWL_DELAY_MS,
+  jitterMs = DEFAULT_CRAWL_JITTER_MS,
+  fetchFn = resolveDefaultFetch(),
+  getLocalStorage = () => resolveDefaultStorage("localStorage"),
+  getSessionStorage = () => resolveDefaultStorage("sessionStorage"),
+  maxRetries = DEFAULT_CRAWL_MAX_RETRIES,
+  maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES,
+  baseBackoffMs = DEFAULT_CRAWL_BASE_BACKOFF_MS,
+  maxBackoffMs = DEFAULT_CRAWL_MAX_BACKOFF_MS,
+  sleepFn = defaultCrawlSleep,
+  randomFn = Math.random,
+  controller = null,
+  onProgress = null,
+  onRetry = null,
+  onAuthPause = null,
+} = {}) {
+  const cleanBase = typeof apiBase === "string" ? apiBase.trim().replace(/\/+$/, "") : "";
+  if (!ALLOWED_API_BASES.has(cleanBase)) {
+    throw new Error("scanEmptyFoldersLive requires an allowlisted PikPak apiBase");
+  }
+  if (typeof fetchFn !== "function") {
+    throw new Error("scanEmptyFoldersLive requires a fetch implementation");
+  }
+
+  const activeController = controller || createActionController();
+  const workerLimit = clampConcurrency(concurrency);
+  const startParentId = typeof rootParentId === "string" ? rootParentId.trim() : "";
+  const rawRootPath = typeof rootPath === "string" ? rootPath.trim() : "/";
+  const startPath = !rawRootPath || rawRootPath === "/"
+    ? "/"
+    : `/${rawRootPath.replace(/^\/+|\/+$/g, "")}`;
+
+  const queue = [{ id: startParentId, parentId: "", path: startPath }];
+  const visitedFolders = new Set([startParentId]);
+  const nodes = [];
+
+  let foldersChecked = 0;
+  let activeWorkers = 0;
+  let firstFatalError = null;
+  let cancelled = false;
+  const idleWaiters = [];
+
+  const emitProgress = () => {
+    if (typeof onProgress === "function") {
+      onProgress({
+        foldersChecked,
+        foldersQueued: queue.length,
+        activeWorkers,
+        nodesVisited: nodes.length,
+        state: cancelled ? "cancelled" : activeController.getState(),
+      });
+    }
+  };
+
+  const wakeIdleWorkers = () => {
+    while (idleWaiters.length > 0) {
+      const fn = idleWaiters.shift();
+      fn();
+    }
+  };
+
+  async function processFolder(folder) {
+    const seenNonFolderIds = new Set();
+    const seenChildFolderIds = new Set();
+    const childFolderIds = [];
+    const seenTokens = new Set();
+    let pageToken = "";
+
+    while (true) {
+      await activeController.waitWhilePaused();
+
+      const params = new URLSearchParams();
+      params.set("parent_id", folder.id);
+      params.set("limit", "100");
+      params.set("filters", LIVE_EMPTY_FOLDER_FILTERS_JSON);
+      if (pageToken) {
+        params.set("page_token", pageToken);
+      }
+      const url = `${cleanBase}/drive/v1/files?${params.toString()}`;
+
+      const data = await requestPikPakJsonWithRecovery({
+        apiBase: cleanBase,
+        url,
+        method: "GET",
+        expectedStatus: 200,
+        fetchFn,
+        getLocalStorage,
+        getSessionStorage,
+        maxRetries,
+        maxAuthRetries,
+        baseBackoffMs,
+        maxBackoffMs,
+        sleepFn,
+        controller: activeController,
+        onRetry,
+        onAuthPause,
+      });
+
+      const items = Array.isArray(data && data.files) ? data.files : [];
+      for (const item of items) {
+        if (!item || typeof item !== "object" || !item.id) continue;
+        if (item.trashed === true) continue;
+        const itemId = String(item.id).trim();
+        if (!itemId) continue;
+
+        if (item.kind === "drive#folder") {
+          if (!seenChildFolderIds.has(itemId)) {
+            seenChildFolderIds.add(itemId);
+            childFolderIds.push(itemId);
+          }
+          if (!visitedFolders.has(itemId)) {
+            visitedFolders.add(itemId);
+            const itemName = typeof item.name === "string" ? item.name : itemId;
+            const subPath =
+              folder.path && folder.path !== "/"
+                ? `${folder.path}/${itemName}`
+                : `/${itemName}`;
+            queue.push({ id: itemId, parentId: folder.id, path: subPath });
+            wakeIdleWorkers();
+          }
+        } else {
+          seenNonFolderIds.add(itemId);
+        }
+      }
+
+      const nextToken = typeof data?.next_page_token === "string" ? data.next_page_token : "";
+      if (!nextToken || seenTokens.has(nextToken)) break;
+      seenTokens.add(nextToken);
+      pageToken = nextToken;
+
+      const waitMs = delayMs + Math.floor(randomFn() * Math.max(0, jitterMs));
+      if (waitMs > 0) {
+        await sleepFn(waitMs, activeController.signal);
+      }
+    }
+
+    // Only commit completed folder nodes so cancelled/partial listings never look falsely empty
+    nodes.push({
+      id: folder.id,
+      parentId: folder.parentId,
+      path: folder.path,
+      directFileCount: seenNonFolderIds.size,
+      childFolderIds,
+    });
+  }
+
+  async function workerLoop() {
+    while (true) {
+      if (
+        firstFatalError ||
+        cancelled ||
+        activeController.signal.aborted ||
+        activeController.getState() === "cancelled"
+      ) {
+        cancelled = cancelled || activeController.signal.aborted || activeController.getState() === "cancelled";
+        return;
+      }
+
+      try {
+        await activeController.waitWhilePaused();
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          cancelled = true;
+          wakeIdleWorkers();
+          return;
+        }
+        throw err;
+      }
+
+      if (queue.length === 0) {
+        if (activeWorkers === 0) return;
+        await new Promise((resolve) => {
+          idleWaiters.push(resolve);
+        });
+        continue;
+      }
+
+      const folder = queue.shift();
+      activeWorkers += 1;
+      emitProgress();
+
+      try {
+        await processFolder(folder);
+        foldersChecked += 1;
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          cancelled = true;
+        } else if (!firstFatalError) {
+          firstFatalError = err;
+          activeController.cancel();
+        }
+        wakeIdleWorkers();
+        return;
+      } finally {
+        activeWorkers -= 1;
+        emitProgress();
+        if (queue.length === 0 && activeWorkers === 0) {
+          wakeIdleWorkers();
+        }
+      }
+
+      const waitMs = delayMs + Math.floor(randomFn() * Math.max(0, jitterMs));
+      if (waitMs > 0 && queue.length > 0 && !firstFatalError && !cancelled) {
+        try {
+          await sleepFn(waitMs, activeController.signal);
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            cancelled = true;
+            wakeIdleWorkers();
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  const workers = Array.from({ length: workerLimit }, () => workerLoop());
+  await Promise.all(workers);
+
+  if (firstFatalError) {
+    throw firstFatalError;
+  }
+
+  emitProgress();
+  Object.defineProperty(nodes, "cancelled", {
+    value: cancelled,
+    enumerable: false,
+    configurable: true,
+  });
+  return nodes;
 }

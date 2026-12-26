@@ -1,4 +1,4 @@
-# PikPak Smart Video Deduplicator (`v2.3.0`) — User Manual
+# PikPak Smart Video Deduplicator (`v2.4.0`) — User Manual
 
 A quick, practical guide to installing, scanning, reviewing, and safely cleaning duplicate videos on PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`).
 
@@ -12,7 +12,7 @@ A quick, practical guide to installing, scanning, reviewing, and safely cleaning
    - https://raw.githubusercontent.com/lucaslantis/pikpak-dedupe-helper/main/dist/pikpak-dedupe-helper.user.js
 4. Click **Install** in the Tampermonkey prompt. *(Fallback: open Tampermonkey Dashboard → **Create a new script**, paste `dist/pikpak-dedupe-helper.user.js`, and press `Ctrl+S`.)*
 5. Sign in to `https://mypikpak.com`, `https://mypikpak.net`, or `https://pikpak.me`.
-6. Click the floating **PikPak Dedupe** button in the bottom-right corner to open **PikPak Smart Dedupe v2.3**.
+6. Click the floating **PikPak Dedupe** button in the bottom-right corner to open **PikPak Smart Dedupe v2.4**.
 
 > **Note:** On first visual thumbnail scan, Tampermonkey may ask permission for `@connect *` so the script can read PikPak thumbnail CDN images anonymously (zero auth headers sent).
 
@@ -111,8 +111,9 @@ Choose a rule from the dropdown before clicking **Auto-Select Exact (T1)** or **
 
 | Action | What It Does | Reversibility |
 | --- | --- | --- |
-| **Quarantine (_Duplicates_Review)** *(recommended first)* | Moves selected files into root `/_Duplicates_Review` via chunked `batchMove` (50 files/chunk), saves a progressive receipt in IndexedDB, and downloads a backup JSON receipt. Quarantined files are excluded from future duplicate detection. | **1-Click Undo Move** restores files to their original folders (even if some folders return HTTP 404). Click **Download Receipt** anytime to save the latest receipt. |
+| **Quarantine (_Duplicates_Review)** *(recommended first)* | Moves selected files into root `/_Duplicates_Review` via chunked `batchMove` (50 files/chunk) and saves a progressive receipt in IndexedDB. Auto-downloading the backup JSON receipt is opt-in via **Auto-download Receipt JSON** (OFF by default). Quarantined files are excluded from future duplicate detection. | **1-Click Undo Move** restores files to their original folders (even if some folders return HTTP 404). Click **Download Receipt** anytime to save the latest receipt manually. |
 | **Move to Trash** | Sends selected files to PikPak Trash via chunked `batchTrash` (50 files/chunk). **No permanent delete (`batchDelete`) exists anywhere in the script.** | Recoverable from PikPak Web Trash until purged. |
+| **Check Empty Folders** *(Scan/Tools bar)* | Live-scans the current **Scan Scope** (`Full Drive`, `Current Folder`, or `Selected Folder`) using `trashed: false` (so pending downloads still count as non-empty). Lists leaf empty folders and empty folder trees (`Topmost empty folders only` ON by default) with **Pause/Resume/Cancel**, **Select All / Clear**, and per-row **Protect**. | Re-verifies every selected folder live (including recursive subtree checks) before moving verified-empty folders to PikPak Trash (recoverable from Trash). Root, quarantine, and protected folders (plus parents of protected subfolders) are never marked empty. |
 
 - Click **Cancel Action** to abort an in-progress move or trash batch.
 - Click any row thumbnail or **Preview** to inspect metadata and play an on-demand HTTPS stream inside the modal (use **Retry Stream** if a signed link expires, or **Open Folder** to open the file in PikPak Web).

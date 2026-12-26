@@ -2,15 +2,15 @@
 
 ## Overall Goal & Live Counts
 - **Goal**: Smart Video Deduplicator userscript for PikPak Web (M1–M4 + v2.1).
-- **Stage**: **v2.3.0** complete — live-verified **Batch Clean 100% Folder B** (Merge/Quarantine & Fast Trash) with anti-chain keeper pinning shipped.
+- **Stage**: **v2.4.0** complete — opt-in **Auto-download Receipt JSON** (OFF by default) + live-verified **Check Empty Folders** scanner & cleaner shipped.
 - **Repo**: https://github.com/lucaslantis/pikpak-dedupe-helper (public, `UNLICENSED` / All Rights Reserved).
-- **Bundle**: `dist/pikpak-dedupe-helper.user.js` (`2.3.0`, 8 modules, 390,284 bytes, `@grant GM_xmlhttpRequest`, `@connect *`).
-- **Tests**: 62/62 passing (`dedupe`: 9, `crawler`: 8, `milestone2`: 16, `dhash`: 8, `milestone4`: 21 including mock-DOM boot, 10.5k scale, 2.5k folder-overlap, page-scoped T1, empty-folder trash, exact-backup-aware fuzzy lock, folder-trash guard, Partial mode, Folder Merge, and Batch 100% Folder B planner + live merge/trash tests).
+- **Bundle**: `dist/pikpak-dedupe-helper.user.js` (`2.4.0`, 8 modules, 433,168 bytes, `@grant GM_xmlhttpRequest`, `@connect *`).
+- **Tests**: 66/66 passing (`dedupe`: 9, `crawler`: 8, `milestone2`: 16, `dhash`: 8, `milestone4`: 25 including mock-DOM boot, 10.5k scale, 2.5k folder-overlap, page-scoped T1, empty-folder trash, exact-backup-aware fuzzy lock, folder-trash guard, Partial mode, Folder Merge, Batch 100% Folder B, live Check Empty Folders scanner/cleaner, and opt-in receipt auto-download).
 - **Docs**: [`USER_MANUAL.md`](USER_MANUAL.md) (end-user install, workflow, tiers, safety, Not a Duplicate & troubleshooting).
 - **Rollback**: `.backup-v1/` (v1 files preserved; root v1 parity untouched at 9/9).
 
 ## Current Focus
-- Shipped v2.3.0: Folders-tab `Batch 100% Folder B (N)` modal (`This Page` / `All Filtered`, `100% Contained` / `Jaccard 100%`, Undoable Merge with combined receipt vs Fast live-verified subfolder-free Trash, Pause/Cancel, and anti-chain keeper pinning).
+- Shipped v2.4.0: opt-in `Auto-download Receipt JSON` checkbox (default OFF, receipts always saved to IndexedDB, manual `Download Receipt` unconditional) + live-verified `Check Empty Folders` scanner & cleaner (`scanEmptyFoldersLive`, `findEmptyFolderCandidates`, `executeTrashEmptyFoldersLive`, Empty Folders modal with Pause/Cancel, Topmost-only toggle, per-row Protect, and live re-verification before trash).
 
 ## Dead Ends & Gotchas
 - M4 UI boot crash: relying only on `node --check` + pure unit tests missed dropped `ui-shadow.js` setters -> automated headless mock-DOM boot test in `tests/milestone4.test.mjs` now executes `dist/pikpak-dedupe-helper.user.js` directly.
@@ -22,11 +22,11 @@
 - PikPak captcha tokens rotate ~5 min; `readAuthHeaders` picks the freshest non-expired `captcha*` key and caps consecutive auth retries at 5.
 
 ## Recent Milestones
+- **v2.4.0 Empty Folders & Opt-In Receipt Download (2026-12-26)**: Opt-in Receipt JSON auto-download (OFF by default), live `scanEmptyFoldersLive`, bottom-up `findEmptyFolderCandidates`, Empty Folders modal & live-verified cleaner; 433,168 B, 66/66 pass.
 - **v2.3.0 Batch 100% Folder B (2026-12-26)**: Pure `buildBatchExactBPlan` with keeper pinning, Folders-tab batch modal, live Merge (combined Undo receipt) & subfolder-free Trash, Pause/Cancel; 390,284 B, 62/62 pass.
 - **v2.2.0 Folder Merge & Partial Mode (2026-12-26)**: Live-verified `Merge B->A`/`A->B`, `Partial` (`>=25%`, `>=3`) selector, unified progressive Undo receipt, conflict/subfolder safety; 355,685 B, 59/59 pass.
 - **v2.1.0 Folder Overlap Lock & Trash A/B (2026-12-26)**: Exact-backup-aware fuzzy lock, protected canonical rep, Select Folder A, guarded Trash Folder A/B modal; 303,737 B, 56/56 pass.
-- **v2.1.0 Trash Empty Folders (2026-12-26)**: Opt-in checkbox, live `isFolderLiveEmpty`/`findEmptyFolderIds`, `trashVerifiedEmptyFolders` guardrails; 291,031 B, 54/54 pass.
 
 ## Exact Next Steps
-1. Update Tampermonkey from GitHub Raw `dist/pikpak-dedupe-helper.user.js` (v2.3.0).
-2. Smoke-test live on `mypikpak.com` (Folders tab `Batch 100% Folder B` modal, Undoable Merge combined receipt, Fast Trash subfolder guard, Pause/Cancel).
+1. Update Tampermonkey from GitHub Raw `dist/pikpak-dedupe-helper.user.js` (v2.4.0).
+2. Smoke-test live on `mypikpak.com` (`Auto-download Receipt JSON` OFF by default + `Check Empty Folders` live scan, Topmost toggle, Protect, and live-verified Trash).

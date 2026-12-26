@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PikPak Dedupe Helper
 // @namespace    local.pikpak.dedupe.helper
-// @version      2.3.0
-// @description  Smart Video Deduplicator v2.3.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap (with Partial mode, live-verified Merge B->A / A->B, and Batch Clean 100% Folder B with anti-chain keeper pinning), Protected Folders Whitelist, persistent Not a Duplicate (Dismiss Group), Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
+// @version      2.4.0
+// @description  Smart Video Deduplicator v2.4.0: 4-tier duplicate detection (Exact GCID, Visual dHash, Duration, Name), Folder-Level Overlap (Partial mode, live-verified Merge B->A / A->B, Batch Clean 100% Folder B with anti-chain keeper pinning), live Check Empty Folders scanner & cleaner, opt-in Receipt JSON auto-download, Protected Folders Whitelist, persistent Not a Duplicate (Dismiss Group), Keep-1 with All-Copies Lock, Quarantine batchMove with 1-Click Undo, chunked batchTrash, and Quick Video Preview.
 // @match        https://mypikpak.com/*
 // @match        https://mypikpak.net/*
 // @match        https://pikpak.me/*
@@ -819,7 +819,7 @@
 
   function createActionController() {
     const abortController = new AbortController();
-    let state = "running"; // running | paused-auth | cancelled
+    let state = "running"; // running | paused | paused-auth | cancelled
     let waiters = [];
 
     function flushWaiters() {
@@ -833,11 +833,14 @@
       getState() {
         return state;
       },
+      pause() {
+        if (state === "running") state = "paused";
+      },
       pauseForAuth() {
         if (state !== "cancelled") state = "paused-auth";
       },
       resume() {
-        if (state === "paused-auth") {
+        if (state === "paused" || state === "paused-auth") {
           state = "running";
           flushWaiters();
         }
@@ -848,7 +851,7 @@
         flushWaiters();
       },
       async waitWhilePaused() {
-        while (state === "paused-auth") {
+        while (state === "paused" || state === "paused-auth") {
           if (abortController.signal.aborted) throw makeCrawlAbortError();
           await new Promise((resolve) => {
             waiters.push(resolve);
@@ -1802,6 +1805,250 @@
       hasSubfolders: subfolders.length > 0,
       nonTrashedCount: seenNonTrashedIds.size,
     };
+  }
+
+  /**
+   * Recursively scans folders live via PikPak API using `filters={"trashed":{"eq":false}}`
+   * (omitting PHASE_TYPE_COMPLETE so pending/downloading items still count as non-empty).
+   * Reuses dynamic auth-reader, 429/5xx backoff, auth-pause, and Pause/Cancel controller.
+   * Returns an array of completed visited folder nodes:
+   *   `{ id, parentId, path, directFileCount, childFolderIds }`.
+   */
+  async function scanEmptyFoldersLive({
+    apiBase,
+    rootParentId = "",
+    rootPath = "/",
+    concurrency = DEFAULT_CONCURRENCY,
+    delayMs = DEFAULT_CRAWL_DELAY_MS,
+    jitterMs = DEFAULT_CRAWL_JITTER_MS,
+    fetchFn = resolveDefaultFetch(),
+    getLocalStorage = () => resolveDefaultStorage("localStorage"),
+    getSessionStorage = () => resolveDefaultStorage("sessionStorage"),
+    maxRetries = DEFAULT_CRAWL_MAX_RETRIES,
+    maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES,
+    baseBackoffMs = DEFAULT_CRAWL_BASE_BACKOFF_MS,
+    maxBackoffMs = DEFAULT_CRAWL_MAX_BACKOFF_MS,
+    sleepFn = defaultCrawlSleep,
+    randomFn = Math.random,
+    controller = null,
+    onProgress = null,
+    onRetry = null,
+    onAuthPause = null,
+  } = {}) {
+    const cleanBase = typeof apiBase === "string" ? apiBase.trim().replace(/\/+$/, "") : "";
+    if (!ALLOWED_API_BASES.has(cleanBase)) {
+      throw new Error("scanEmptyFoldersLive requires an allowlisted PikPak apiBase");
+    }
+    if (typeof fetchFn !== "function") {
+      throw new Error("scanEmptyFoldersLive requires a fetch implementation");
+    }
+
+    const activeController = controller || createActionController();
+    const workerLimit = clampConcurrency(concurrency);
+    const startParentId = typeof rootParentId === "string" ? rootParentId.trim() : "";
+    const rawRootPath = typeof rootPath === "string" ? rootPath.trim() : "/";
+    const startPath = !rawRootPath || rawRootPath === "/"
+      ? "/"
+      : `/${rawRootPath.replace(/^\/+|\/+$/g, "")}`;
+
+    const queue = [{ id: startParentId, parentId: "", path: startPath }];
+    const visitedFolders = new Set([startParentId]);
+    const nodes = [];
+
+    let foldersChecked = 0;
+    let activeWorkers = 0;
+    let firstFatalError = null;
+    let cancelled = false;
+    const idleWaiters = [];
+
+    const emitProgress = () => {
+      if (typeof onProgress === "function") {
+        onProgress({
+          foldersChecked,
+          foldersQueued: queue.length,
+          activeWorkers,
+          nodesVisited: nodes.length,
+          state: cancelled ? "cancelled" : activeController.getState(),
+        });
+      }
+    };
+
+    const wakeIdleWorkers = () => {
+      while (idleWaiters.length > 0) {
+        const fn = idleWaiters.shift();
+        fn();
+      }
+    };
+
+    async function processFolder(folder) {
+      const seenNonFolderIds = new Set();
+      const seenChildFolderIds = new Set();
+      const childFolderIds = [];
+      const seenTokens = new Set();
+      let pageToken = "";
+
+      while (true) {
+        await activeController.waitWhilePaused();
+
+        const params = new URLSearchParams();
+        params.set("parent_id", folder.id);
+        params.set("limit", "100");
+        params.set("filters", LIVE_EMPTY_FOLDER_FILTERS_JSON);
+        if (pageToken) {
+          params.set("page_token", pageToken);
+        }
+        const url = `${cleanBase}/drive/v1/files?${params.toString()}`;
+
+        const data = await requestPikPakJsonWithRecovery({
+          apiBase: cleanBase,
+          url,
+          method: "GET",
+          expectedStatus: 200,
+          fetchFn,
+          getLocalStorage,
+          getSessionStorage,
+          maxRetries,
+          maxAuthRetries,
+          baseBackoffMs,
+          maxBackoffMs,
+          sleepFn,
+          controller: activeController,
+          onRetry,
+          onAuthPause,
+        });
+
+        const items = Array.isArray(data && data.files) ? data.files : [];
+        for (const item of items) {
+          if (!item || typeof item !== "object" || !item.id) continue;
+          if (item.trashed === true) continue;
+          const itemId = String(item.id).trim();
+          if (!itemId) continue;
+
+          if (item.kind === "drive#folder") {
+            if (!seenChildFolderIds.has(itemId)) {
+              seenChildFolderIds.add(itemId);
+              childFolderIds.push(itemId);
+            }
+            if (!visitedFolders.has(itemId)) {
+              visitedFolders.add(itemId);
+              const itemName = typeof item.name === "string" ? item.name : itemId;
+              const subPath =
+                folder.path && folder.path !== "/"
+                  ? `${folder.path}/${itemName}`
+                  : `/${itemName}`;
+              queue.push({ id: itemId, parentId: folder.id, path: subPath });
+              wakeIdleWorkers();
+            }
+          } else {
+            seenNonFolderIds.add(itemId);
+          }
+        }
+
+        const nextToken = typeof data?.next_page_token === "string" ? data.next_page_token : "";
+        if (!nextToken || seenTokens.has(nextToken)) break;
+        seenTokens.add(nextToken);
+        pageToken = nextToken;
+
+        const waitMs = delayMs + Math.floor(randomFn() * Math.max(0, jitterMs));
+        if (waitMs > 0) {
+          await sleepFn(waitMs, activeController.signal);
+        }
+      }
+
+      // Only commit completed folder nodes so cancelled/partial listings never look falsely empty
+      nodes.push({
+        id: folder.id,
+        parentId: folder.parentId,
+        path: folder.path,
+        directFileCount: seenNonFolderIds.size,
+        childFolderIds,
+      });
+    }
+
+    async function workerLoop() {
+      while (true) {
+        if (
+          firstFatalError ||
+          cancelled ||
+          activeController.signal.aborted ||
+          activeController.getState() === "cancelled"
+        ) {
+          cancelled = cancelled || activeController.signal.aborted || activeController.getState() === "cancelled";
+          return;
+        }
+
+        try {
+          await activeController.waitWhilePaused();
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            cancelled = true;
+            wakeIdleWorkers();
+            return;
+          }
+          throw err;
+        }
+
+        if (queue.length === 0) {
+          if (activeWorkers === 0) return;
+          await new Promise((resolve) => {
+            idleWaiters.push(resolve);
+          });
+          continue;
+        }
+
+        const folder = queue.shift();
+        activeWorkers += 1;
+        emitProgress();
+
+        try {
+          await processFolder(folder);
+          foldersChecked += 1;
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            cancelled = true;
+          } else if (!firstFatalError) {
+            firstFatalError = err;
+            activeController.cancel();
+          }
+          wakeIdleWorkers();
+          return;
+        } finally {
+          activeWorkers -= 1;
+          emitProgress();
+          if (queue.length === 0 && activeWorkers === 0) {
+            wakeIdleWorkers();
+          }
+        }
+
+        const waitMs = delayMs + Math.floor(randomFn() * Math.max(0, jitterMs));
+        if (waitMs > 0 && queue.length > 0 && !firstFatalError && !cancelled) {
+          try {
+            await sleepFn(waitMs, activeController.signal);
+          } catch (err) {
+            if (err && err.name === "AbortError") {
+              cancelled = true;
+              wakeIdleWorkers();
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    const workers = Array.from({ length: workerLimit }, () => workerLoop());
+    await Promise.all(workers);
+
+    if (firstFatalError) {
+      throw firstFatalError;
+    }
+
+    emitProgress();
+    Object.defineProperty(nodes, "cancelled", {
+      value: cancelled,
+      enumerable: false,
+      configurable: true,
+    });
+    return nodes;
   }
 
   // === MODULE: src/cache-db.js ===
@@ -4207,6 +4454,146 @@
       totalFiles,
       totalBytes,
     };
+  }
+
+  /**
+   * Pure bottom-up empty folder analyzer.
+   * A folder is empty ONLY if:
+   * - directFileCount === 0
+   * - NOT root ("" or "/")
+   * - NOT quarantine (by ID or path)
+   * - NOT protected (isPathProtected)
+   * - ALL of its childFolderIds exist in folderNodes and are also empty
+   *   (any folder containing a file, unvisited child, protected subfolder, or quarantine subfolder is NEVER empty).
+   * Tags each empty folder with:
+   * - emptyKind: "leaf" (0 subfolders) | "subtree" (emptySubfolderCount empty subfolders, 0 files)
+   * - emptySubfolderCount: total count of empty descendant folders
+   * - isTopmostEmpty: true when its parent is NOT empty
+   * Returns sorted candidates (topmost empty folders first, then path order).
+   */
+  function findEmptyFolderCandidates(
+    folderNodes,
+    {
+      protectedFolders = [],
+      quarantineFolderId = "",
+      quarantineFolderName = "_Duplicates_Review",
+    } = {}
+  ) {
+    const cleanQuarantineId =
+      typeof quarantineFolderId === "string" ? quarantineFolderId.trim() : "";
+    const quarantinePrefix = normalizeProtectedFolderPrefix(
+      quarantineFolderName || "_Duplicates_Review"
+    );
+
+    const nodeMap = new Map();
+    for (const raw of Array.isArray(folderNodes) ? folderNodes : []) {
+      if (!raw || typeof raw !== "object") continue;
+      const id = typeof raw.id === "string" ? raw.id.trim() : "";
+      const parentId = typeof raw.parentId === "string" ? raw.parentId.trim() : "";
+      const normPath = normalizeFolderPath(raw.path);
+      const directFileCount = Number(raw.directFileCount);
+      const safeFileCount = Number.isFinite(directFileCount) && directFileCount >= 0 ? directFileCount : 1;
+
+      const childFolderIds = [];
+      const seenChild = new Set();
+      for (const cid of Array.isArray(raw.childFolderIds) ? raw.childFolderIds : []) {
+        const cleanCid = typeof cid === "string" ? cid.trim() : "";
+        if (!cleanCid || seenChild.has(cleanCid)) continue;
+        seenChild.add(cleanCid);
+        childFolderIds.push(cleanCid);
+      }
+
+      nodeMap.set(id, {
+        id,
+        parentId,
+        path: normPath || "/",
+        directFileCount: safeFileCount,
+        childFolderIds,
+      });
+    }
+
+    const memo = new Map();
+    const visiting = new Set();
+
+    function evaluateNode(id) {
+      if (memo.has(id)) return memo.get(id);
+      const node = nodeMap.get(id);
+      if (!node) {
+        return { empty: false, emptySubfolderCount: 0 };
+      }
+      if (visiting.has(id)) {
+        return { empty: false, emptySubfolderCount: 0 };
+      }
+
+      const isRoot = !node.id || !node.path || node.path === "/";
+      const isQuarantine =
+        (cleanQuarantineId && node.id === cleanQuarantineId) ||
+        (quarantinePrefix && isPathProtected(node.path, [quarantinePrefix]));
+      const isProtected = isPathProtected(node.path, protectedFolders);
+
+      if (isRoot || isQuarantine || isProtected || node.directFileCount > 0) {
+        const res = { empty: false, emptySubfolderCount: 0 };
+        memo.set(id, res);
+        return res;
+      }
+
+      visiting.add(id);
+      let emptySubfolderCount = 0;
+      let allChildrenEmpty = true;
+
+      for (const childId of node.childFolderIds) {
+        if (!nodeMap.has(childId)) {
+          allChildrenEmpty = false;
+          break;
+        }
+        const childRes = evaluateNode(childId);
+        if (!childRes.empty) {
+          allChildrenEmpty = false;
+          break;
+        }
+        emptySubfolderCount += 1 + childRes.emptySubfolderCount;
+      }
+
+      visiting.delete(id);
+      const res = allChildrenEmpty
+        ? { empty: true, emptySubfolderCount }
+        : { empty: false, emptySubfolderCount: 0 };
+      memo.set(id, res);
+      return res;
+    }
+
+    for (const id of nodeMap.keys()) {
+      evaluateNode(id);
+    }
+
+    const candidates = [];
+    for (const node of nodeMap.values()) {
+      const res = memo.get(node.id);
+      if (!res || !res.empty) continue;
+      const parentRes = node.parentId ? memo.get(node.parentId) : null;
+      const isTopmostEmpty = !(parentRes && parentRes.empty);
+      const emptyKind = res.emptySubfolderCount === 0 ? "leaf" : "subtree";
+
+      candidates.push({
+        id: node.id,
+        parentId: node.parentId,
+        path: node.path,
+        directFileCount: 0,
+        childFolderIds: node.childFolderIds.slice(),
+        emptyKind,
+        emptySubfolderCount: res.emptySubfolderCount,
+        isTopmostEmpty,
+      });
+    }
+
+    candidates.sort(
+      (a, b) =>
+        (b.isTopmostEmpty ? 1 : 0) - (a.isTopmostEmpty ? 1 : 0) ||
+        a.path.localeCompare(b.path) ||
+        a.id.localeCompare(b.id)
+    );
+
+    return candidates;
   }
 
   // === MODULE: src/dedupe-engine.js ===
@@ -6688,6 +7075,85 @@
   .ppd-preview-retry.visible {
     display: inline-block;
   }
+  .ppd-empty-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(5, 8, 14, 0.8);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 18;
+  }
+  .ppd-empty-overlay.open {
+    display: flex;
+  }
+  .ppd-empty-dialog {
+    width: 720px;
+    max-width: 100%;
+    max-height: 86vh;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 10px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.7);
+  }
+  .ppd-empty-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .ppd-empty-progress {
+    font-size: 12px;
+    color: #8b949e;
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .ppd-empty-list {
+    flex: 1 1 auto;
+    min-height: 160px;
+    max-height: 46vh;
+    overflow-y: auto;
+    background: #0d1117;
+    border: 1px solid #21262d;
+    border-radius: 6px;
+  }
+  .ppd-empty-row {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid #21262d;
+  }
+  .ppd-empty-row:last-child {
+    border-bottom: none;
+  }
+  .ppd-empty-row.selected {
+    background: rgba(248, 81, 73, 0.08);
+  }
+  .ppd-empty-row-main {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ppd-empty-path {
+    font-size: 12px;
+    font-weight: 600;
+    color: #e6edf3;
+    word-break: break-all;
+  }
+  .ppd-empty-meta {
+    font-size: 11px;
+    color: #8b949e;
+  }
   @media (max-width: 720px) {
     .ppd-launcher {
       right: 12px;
@@ -6853,6 +7319,14 @@
     onRequestTrashFolder = () => {},
     onRequestMergeFolders = () => {},
     onRequestBatchExactB = () => {},
+    onAutoDownloadReceiptChange = () => {},
+    onStartEmptyFoldersScan = () => {},
+    onPauseEmptyFoldersScan = () => {},
+    onResumeEmptyFoldersScan = () => {},
+    onCancelEmptyFoldersScan = () => {},
+    onProtectEmptyFolder = () => {},
+    onRequestTrashEmptyFolders = () => {},
+    onCloseEmptyFolders = () => {},
     onPageChange = () => {},
   } = {}) {
     const host = doc.createElement("div");
@@ -7011,6 +7485,20 @@
       textContent: "Clear Cache",
       onClick: () => onClearCache(),
     });
+    const checkEmptyFoldersBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Check Empty Folders",
+      title: "Live-scan the selected scope for empty folders and empty folder trees",
+      onClick: () => {
+        onStartEmptyFoldersScan({
+          scope: scopeSelect.value,
+          folderId: folderIdInput.value.trim(),
+          concurrency: Number(concurrencySelect.value),
+          delayMs: Math.max(0, Number(delayInput.value) || 0),
+        });
+      },
+    });
 
     const scanBody = createEl(doc, "div", { className: "ppd-scan-body" }, [
       createEl(doc, "div", { className: "ppd-row" }, [
@@ -7039,6 +7527,7 @@
         exportBtn,
         importBtn,
         clearCacheBtn,
+        checkEmptyFoldersBtn,
         importInput,
       ]),
       createEl(doc, "div", { className: "ppd-stats" }, [
@@ -7409,6 +7898,23 @@
       disabled: true,
       onClick: () => onDownloadReceipt(),
     });
+
+    const autoDownloadReceiptCheckbox = createEl(doc, "input", {
+      type: "checkbox",
+      checked: false,
+      onChange: () => onAutoDownloadReceiptChange(Boolean(autoDownloadReceiptCheckbox.checked)),
+    });
+
+    const autoDownloadReceiptToggle = createEl(
+      doc,
+      "label",
+      {
+        className: "ppd-check-label",
+        title:
+          "When enabled, automatically downloads the Undo Receipt JSON file after Quarantine, Merge, or Batch Merge (receipts are always saved to IndexedDB)",
+      },
+      [autoDownloadReceiptCheckbox, "Auto-download Receipt JSON"]
+    );
 
     const trashEmptyFoldersCheckbox = createEl(doc, "input", {
       type: "checkbox",
@@ -8082,8 +8588,262 @@
       ]
     );
 
+    // Empty Folders Live Scanner Modal
+    let emptyFoldersCandidates = [];
+    const emptyFoldersSelectedIds = new Set();
+    let emptyFoldersScanState = "idle"; // idle | running | paused | paused-auth | cancelled | completed | error
+    let isScanCurrentlyActive = false;
+
+    const emptyFoldersProgressText = createEl(doc, "div", {
+      className: "ppd-empty-progress",
+      textContent: "Folders checked: 0 • Empty found: 0",
+    });
+    const emptyFoldersPauseBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Pause",
+      disabled: true,
+      onClick: () => onPauseEmptyFoldersScan(),
+    });
+    const emptyFoldersResumeBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Resume",
+      disabled: true,
+      onClick: () => onResumeEmptyFoldersScan(),
+    });
+    const emptyFoldersCancelBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger",
+      type: "button",
+      textContent: "Cancel",
+      disabled: true,
+      onClick: () => onCancelEmptyFoldersScan(),
+    });
+    const emptyFoldersTopmostCheckbox = createEl(doc, "input", {
+      type: "checkbox",
+      checked: true,
+      onChange: () => renderEmptyFoldersList(),
+    });
+    const emptyFoldersTopmostToggle = createEl(
+      doc,
+      "label",
+      {
+        className: "ppd-check-label",
+        title: "Show only topmost empty folders so trashing a parent cleans its empty subfolders in one call",
+      },
+      [emptyFoldersTopmostCheckbox, "Topmost empty folders only"]
+    );
+    const emptyFoldersSelectAllBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Select All",
+      disabled: true,
+      onClick: () => {
+        for (const c of getVisibleEmptyCandidates()) {
+          emptyFoldersSelectedIds.add(c.id);
+        }
+        renderEmptyFoldersList();
+      },
+    });
+    const emptyFoldersClearBtn = createEl(doc, "button", {
+      className: "ppd-btn",
+      type: "button",
+      textContent: "Clear",
+      disabled: true,
+      onClick: () => {
+        emptyFoldersSelectedIds.clear();
+        renderEmptyFoldersList();
+      },
+    });
+    const emptyFoldersTrashBtn = createEl(doc, "button", {
+      className: "ppd-btn ppd-btn-danger",
+      type: "button",
+      textContent: "Trash Selected Empty Folders (0)",
+      disabled: true,
+      onClick: () => {
+        const selected = getVisibleEmptyCandidates().filter((c) => emptyFoldersSelectedIds.has(c.id));
+        if (selected.length === 0) return;
+        onRequestTrashEmptyFolders(selected);
+      },
+    });
+    const emptyFoldersListEl = createEl(doc, "div", { className: "ppd-empty-list" }, [
+      createEl(doc, "div", {
+        className: "ppd-empty",
+        textContent: "Ready to scan for empty folders.",
+      }),
+    ]);
+    const emptyFoldersCloseBtn = createEl(doc, "button", {
+      className: "ppd-close",
+      type: "button",
+      title: "Close",
+      textContent: "×",
+      onClick: () => {
+        closeEmptyFoldersModal();
+        onCloseEmptyFolders();
+      },
+    });
+    const emptyFoldersOverlay = createEl(doc, "div", { className: "ppd-empty-overlay" }, [
+      createEl(doc, "div", { className: "ppd-empty-dialog" }, [
+        createEl(doc, "div", { className: "ppd-empty-header" }, [
+          createEl(doc, "h3", { className: "ppd-confirm-title", textContent: "Empty Folders" }),
+          emptyFoldersCloseBtn,
+        ]),
+        emptyFoldersProgressText,
+        createEl(doc, "div", { className: "ppd-row" }, [
+          emptyFoldersPauseBtn,
+          emptyFoldersResumeBtn,
+          emptyFoldersCancelBtn,
+          emptyFoldersTopmostToggle,
+        ]),
+        createEl(doc, "div", { className: "ppd-row" }, [
+          emptyFoldersSelectAllBtn,
+          emptyFoldersClearBtn,
+          emptyFoldersTrashBtn,
+        ]),
+        emptyFoldersListEl,
+      ]),
+    ]);
+
+    function getVisibleEmptyCandidates() {
+      const topmostOnly = Boolean(emptyFoldersTopmostCheckbox.checked);
+      return topmostOnly
+        ? emptyFoldersCandidates.filter((c) => c && c.isTopmostEmpty)
+        : emptyFoldersCandidates.slice();
+    }
+
+    function syncEmptyFoldersActionButtons() {
+      const scanning =
+        emptyFoldersScanState === "running" ||
+        emptyFoldersScanState === "paused" ||
+        emptyFoldersScanState === "paused-auth";
+      const visible = getVisibleEmptyCandidates();
+      let selectedVisibleCount = 0;
+      for (const c of visible) {
+        if (emptyFoldersSelectedIds.has(c.id)) selectedVisibleCount += 1;
+      }
+      emptyFoldersSelectAllBtn.disabled = scanning || isActionCurrentlyRunning || visible.length === 0;
+      emptyFoldersClearBtn.disabled = scanning || isActionCurrentlyRunning || selectedVisibleCount === 0;
+      emptyFoldersTrashBtn.textContent = `Trash Selected Empty Folders (${selectedVisibleCount})`;
+      emptyFoldersTrashBtn.disabled = scanning || isActionCurrentlyRunning || selectedVisibleCount === 0;
+    }
+
+    function syncCheckEmptyFoldersBtnState() {
+      const emptyScanActive =
+        emptyFoldersScanState === "running" ||
+        emptyFoldersScanState === "paused" ||
+        emptyFoldersScanState === "paused-auth";
+      checkEmptyFoldersBtn.disabled =
+        isScanCurrentlyActive || isActionCurrentlyRunning || emptyScanActive;
+    }
+
+    function renderEmptyFoldersList() {
+      while (emptyFoldersListEl.firstChild) {
+        emptyFoldersListEl.removeChild(emptyFoldersListEl.firstChild);
+      }
+
+      const visible = getVisibleEmptyCandidates();
+      if (visible.length === 0) {
+        const msg =
+          emptyFoldersScanState === "running" ||
+          emptyFoldersScanState === "paused" ||
+          emptyFoldersScanState === "paused-auth"
+            ? "Scanning folders live..."
+            : emptyFoldersCandidates.length > 0
+            ? "No topmost empty folders match the current filter."
+            : "No empty folders found.";
+        emptyFoldersListEl.appendChild(createEl(doc, "div", { className: "ppd-empty", textContent: msg }));
+        syncEmptyFoldersActionButtons();
+        return;
+      }
+
+      const frag = doc.createDocumentFragment();
+      for (const cand of visible) {
+        const checked = emptyFoldersSelectedIds.has(cand.id);
+        const cb = createEl(doc, "input", {
+          type: "checkbox",
+          checked,
+          onChange: () => {
+            if (cb.checked) {
+              emptyFoldersSelectedIds.add(cand.id);
+            } else {
+              emptyFoldersSelectedIds.delete(cand.id);
+            }
+            row.classList.toggle("selected", Boolean(cb.checked));
+            syncEmptyFoldersActionButtons();
+          },
+        });
+        const detailText =
+          cand.emptyKind === "subtree"
+            ? `empty tree: ${cand.emptySubfolderCount} subfolder${cand.emptySubfolderCount === 1 ? "" : "s"}`
+            : "0 items";
+        const protectBtn = createEl(doc, "button", {
+          className: "ppd-btn ppd-btn-sm",
+          type: "button",
+          textContent: "Protect",
+          onClick: () => onProtectEmptyFolder(cand.path),
+        });
+        const row = createEl(
+          doc,
+          "div",
+          { className: `ppd-empty-row${checked ? " selected" : ""}` },
+          [
+            cb,
+            createEl(doc, "div", { className: "ppd-empty-row-main" }, [
+              createEl(doc, "div", { className: "ppd-empty-path", textContent: cand.path }),
+              createEl(doc, "div", { className: "ppd-empty-meta", textContent: detailText }),
+            ]),
+            protectBtn,
+          ]
+        );
+        frag.appendChild(row);
+      }
+      emptyFoldersListEl.appendChild(frag);
+      syncEmptyFoldersActionButtons();
+    }
+
+    function openEmptyFoldersModal() {
+      emptyFoldersOverlay.classList.add("open");
+      renderEmptyFoldersList();
+    }
+
+    function closeEmptyFoldersModal() {
+      emptyFoldersOverlay.classList.remove("open");
+    }
+
+    function setEmptyFoldersState(state) {
+      emptyFoldersScanState = state || "idle";
+      const running = emptyFoldersScanState === "running";
+      const paused = emptyFoldersScanState === "paused" || emptyFoldersScanState === "paused-auth";
+      const active = running || paused;
+
+      emptyFoldersPauseBtn.disabled = !running;
+      emptyFoldersResumeBtn.disabled = !paused;
+      emptyFoldersCancelBtn.disabled = !active;
+      syncCheckEmptyFoldersBtnState();
+      syncEmptyFoldersActionButtons();
+    }
+
+    function setEmptyFoldersProgress({ foldersChecked = 0, emptyFound = 0, statusNote = "" } = {}) {
+      const suffix = statusNote ? ` • ${statusNote}` : "";
+      emptyFoldersProgressText.textContent = `Folders checked: ${foldersChecked} • Empty found: ${emptyFound}${suffix}`;
+    }
+
+    function setEmptyFoldersCandidates(candidates = [], { preserveSelection = true } = {}) {
+      emptyFoldersCandidates = Array.isArray(candidates) ? candidates.slice() : [];
+      const validIds = new Set(emptyFoldersCandidates.map((c) => c.id));
+      if (!preserveSelection) {
+        emptyFoldersSelectedIds.clear();
+      } else {
+        for (const id of Array.from(emptyFoldersSelectedIds)) {
+          if (!validIds.has(id)) emptyFoldersSelectedIds.delete(id);
+        }
+      }
+      renderEmptyFoldersList();
+    }
+
     const closeModal = () => {
       closePreviewModal();
+      closeEmptyFoldersModal();
       backdrop.classList.remove("open");
     };
     const openModal = () => backdrop.classList.add("open");
@@ -8099,7 +8859,7 @@
     const modal = createEl(doc, "div", { className: "ppd-modal" }, [
       createEl(doc, "div", { className: "ppd-header" }, [
         createEl(doc, "div", { className: "ppd-title-wrap" }, [
-          createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.3" }),
+          createEl(doc, "h2", { className: "ppd-title", textContent: "PikPak Smart Dedupe v2.4" }),
           cachedBadge,
           recoverableBadge,
           selectedBadge,
@@ -8159,6 +8919,7 @@
             trashEmptyFoldersToggle,
             undoMoveBtn,
             downloadReceiptBtn,
+            autoDownloadReceiptToggle,
             pauseActionBtn,
             cancelActionBtn,
             toggleProtectedBtn,
@@ -8171,6 +8932,7 @@
         ]),
         groupsContainer,
       ]),
+      emptyFoldersOverlay,
       confirmOverlay,
       previewOverlay,
     ]);
@@ -8218,6 +8980,7 @@
       const running = state === "running";
       const paused = state === "paused" || state === "paused-auth";
       const active = running || paused;
+      isScanCurrentlyActive = active;
 
       startBtn.disabled = active;
       scopeSelect.disabled = active;
@@ -8228,6 +8991,7 @@
       pauseBtn.disabled = !running;
       resumeBtn.disabled = !paused;
       cancelBtn.disabled = !active;
+      syncCheckEmptyFoldersBtnState();
     }
 
     function setActionRunning(running, { paused = false } = {}) {
@@ -8242,6 +9006,8 @@
         trashBtn.disabled = true;
         undoMoveBtn.disabled = true;
       }
+      syncCheckEmptyFoldersBtnState();
+      syncEmptyFoldersActionButtons();
     }
 
     function setBatchExactBCount(count = 0, { actionRunning = isActionCurrentlyRunning } = {}) {
@@ -8972,6 +9738,15 @@
       openPreviewModal,
       setPreviewDetail,
       closePreviewModal,
+      isAutoDownloadReceiptEnabled: () => Boolean(autoDownloadReceiptCheckbox.checked),
+      setAutoDownloadReceiptEnabled: (val) => {
+        autoDownloadReceiptCheckbox.checked = Boolean(val);
+      },
+      openEmptyFoldersModal,
+      closeEmptyFoldersModal,
+      setEmptyFoldersState,
+      setEmptyFoldersProgress,
+      setEmptyFoldersCandidates,
     };
   }
 
@@ -9183,6 +9958,195 @@
       candidateCount: candidates.length,
       trashedFolderIds: trashRes.trashedIds,
       keptNonEmptyCount: checkRes.nonEmptyIds.length,
+      cancelled: Boolean(trashRes.cancelled),
+    };
+  }
+
+  /**
+   * Live-verifies and trashes user-selected empty folder candidates:
+   * - Re-verifies each leaf folder via `isFolderLiveEmpty` and each subtree folder recursively
+   *   via `scanEmptyFoldersLive` (requiring 0 non-trashed files and 0 protected/quarantine descendants).
+   * - Skips any folder that is no longer empty, became protected, is root, or is quarantine.
+   * - Trashes verified-empty folder IDs via `batchTrashFiles` (50/chunk).
+   */
+  async function executeTrashEmptyFoldersLive({
+    apiBase,
+    selectedFolders = [],
+    protectedFolders = [],
+    quarantineFolderId = "",
+    quarantineFolderName = DEFAULT_QUARANTINE_FOLDER_NAME,
+    chunkSize = DEFAULT_BATCH_CHUNK_SIZE,
+    fetchFn,
+    getLocalStorage,
+    getSessionStorage,
+    maxRetries,
+    maxAuthRetries,
+    baseBackoffMs,
+    maxBackoffMs,
+    sleepFn,
+    randomFn,
+    controller = null,
+    onStatus = null,
+    onRetry,
+    onAuthPause,
+  } = {}) {
+    const activeController = controller || createActionController();
+    const cleanQuarantineId =
+      typeof quarantineFolderId === "string" ? quarantineFolderId.trim() : "";
+    const quarantinePrefix = normalizeProtectedFolderPrefix(
+      quarantineFolderName || DEFAULT_QUARANTINE_FOLDER_NAME
+    );
+
+    const isDisallowedFolder = (id, rawPath) => {
+      const cleanId = typeof id === "string" ? id.trim() : "";
+      const normPath = normalizeFolderPath(rawPath);
+      if (!cleanId || !normPath || normPath === "/") return true;
+      if (cleanQuarantineId && cleanId === cleanQuarantineId) return true;
+      if (quarantinePrefix && isPathProtected(normPath, [quarantinePrefix])) return true;
+      if (isPathProtected(normPath, protectedFolders)) return true;
+      return false;
+    };
+
+    const uniqueFolders = [];
+    const seenIds = new Set();
+    for (const item of Array.isArray(selectedFolders) ? selectedFolders : []) {
+      if (!item || typeof item !== "object") continue;
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      uniqueFolders.push({
+        id,
+        path: normalizeFolderPath(item.path),
+        emptyKind: item.emptyKind === "subtree" ? "subtree" : "leaf",
+      });
+    }
+
+    const verifiedEmptyIds = [];
+    const skippedIds = [];
+    let cancelled = false;
+
+    for (let i = 0; i < uniqueFolders.length; i += 1) {
+      if (activeController.signal.aborted || activeController.getState() === "cancelled") {
+        cancelled = true;
+        break;
+      }
+      const folder = uniqueFolders[i];
+      if (typeof onStatus === "function") {
+        onStatus(`Live-verifying empty folder ${i + 1}/${uniqueFolders.length}: ${folder.path}...`);
+      }
+
+      if (isDisallowedFolder(folder.id, folder.path)) {
+        skippedIds.push(folder.id);
+        continue;
+      }
+
+      let stillEmpty = false;
+      try {
+        if (folder.emptyKind === "subtree") {
+          const subNodes = await scanEmptyFoldersLive({
+            apiBase,
+            rootParentId: folder.id,
+            rootPath: folder.path,
+            concurrency: 2,
+            delayMs: 100,
+            fetchFn,
+            getLocalStorage,
+            getSessionStorage,
+            maxRetries,
+            maxAuthRetries,
+            baseBackoffMs,
+            maxBackoffMs,
+            sleepFn,
+            randomFn,
+            controller: activeController,
+            onRetry,
+            onAuthPause,
+          });
+          if (subNodes.cancelled || activeController.signal.aborted || activeController.getState() === "cancelled") {
+            cancelled = true;
+            break;
+          }
+          stillEmpty =
+            Array.isArray(subNodes) &&
+            subNodes.length > 0 &&
+            subNodes.every(
+              (n) =>
+                n &&
+                Number(n.directFileCount) === 0 &&
+                !isDisallowedFolder(n.id, n.path)
+            );
+        } else {
+          stillEmpty = await isFolderLiveEmpty({
+            apiBase,
+            folderId: folder.id,
+            fetchFn,
+            getLocalStorage,
+            getSessionStorage,
+            maxRetries,
+            maxAuthRetries,
+            baseBackoffMs,
+            maxBackoffMs,
+            sleepFn,
+            controller: activeController,
+            onRetry,
+            onAuthPause,
+          });
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          cancelled = true;
+          break;
+        }
+        stillEmpty = false;
+      }
+
+      if (activeController.signal.aborted || activeController.getState() === "cancelled") {
+        cancelled = true;
+        break;
+      }
+
+      if (stillEmpty) {
+        verifiedEmptyIds.push(folder.id);
+      } else {
+        skippedIds.push(folder.id);
+      }
+    }
+
+    if (cancelled || verifiedEmptyIds.length === 0) {
+      return {
+        trashedIds: [],
+        skippedIds,
+        skippedCount: skippedIds.length,
+        verifiedCount: verifiedEmptyIds.length,
+        cancelled,
+      };
+    }
+
+    if (typeof onStatus === "function") {
+      onStatus(`Moving ${verifiedEmptyIds.length} verified empty folder(s) to PikPak Trash...`);
+    }
+
+    const trashRes = await batchTrashFiles({
+      apiBase,
+      ids: verifiedEmptyIds,
+      chunkSize,
+      fetchFn,
+      getLocalStorage,
+      getSessionStorage,
+      maxRetries,
+      baseBackoffMs,
+      maxBackoffMs,
+      sleepFn,
+      controller: activeController,
+      onRetry,
+      onAuthPause,
+    });
+
+    return {
+      trashedIds: trashRes.trashedIds,
+      skippedIds,
+      skippedCount: skippedIds.length,
+      verifiedCount: verifiedEmptyIds.length,
       cancelled: Boolean(trashRes.cancelled),
     };
   }
@@ -10229,6 +11193,10 @@
     const cacheDb = createCacheDb();
     const selection = createSelectionManager();
     let activeCrawler = null;
+    let activeEmptyScanController = null;
+    let emptyScanNodes = [];
+    let emptyScanCandidates = [];
+    let autoDownloadReceipt = false;
     let activeActionController = null;
     let actionUserPaused = false;
     let actionPauseWaiters = [];
@@ -10565,7 +11533,9 @@
             status: moveRes.cancelled ? "partial_cancelled" : "completed",
           });
           await cacheDb.saveReceipt(finalReceipt);
-          triggerJsonDownload(`${finalReceipt.receiptId}.json`, finalReceipt);
+          if (autoDownloadReceipt) {
+            triggerJsonDownload(`${finalReceipt.receiptId}.json`, finalReceipt);
+          }
         }
 
         if (movedIds.length > 0) {
@@ -10602,7 +11572,9 @@
               uncertainIds,
             });
             await cacheDb.saveReceipt(finalReceipt);
-            triggerJsonDownload(`${finalReceipt.receiptId}.json`, finalReceipt);
+            if (autoDownloadReceipt) {
+              triggerJsonDownload(`${finalReceipt.receiptId}.json`, finalReceipt);
+            }
           }
         }
         if (movedIds.length > 0 && quarantineFolder) {
@@ -10842,7 +11814,9 @@
             ui.setStatus("Folder merge paused: waiting for refreshed PikPak session/captcha.");
           },
           onReceiptDownload(receipt) {
-            triggerJsonDownload(`${receipt.receiptId}.json`, receipt);
+            if (autoDownloadReceipt) {
+              triggerJsonDownload(`${receipt.receiptId}.json`, receipt);
+            }
           },
         });
 
@@ -10945,7 +11919,9 @@
             ui.setStatus("Batch 100% B paused: waiting for refreshed PikPak session/captcha.");
           },
           onReceiptDownload(receipt) {
-            triggerJsonDownload(`${receipt.receiptId}.json`, receipt);
+            if (autoDownloadReceipt) {
+              triggerJsonDownload(`${receipt.receiptId}.json`, receipt);
+            }
           },
         });
 
@@ -11094,6 +12070,89 @@
       }
     }
 
+    async function executeTrashEmptyFolders(ui, selectedFolders) {
+      if (activeActionController || activeEmptyScanController) return;
+      if (!Array.isArray(selectedFolders) || selectedFolders.length === 0) return;
+
+      activeActionController = createActionController();
+      ui.setActionRunning(true);
+      ui.hideAuthPause();
+
+      let finalStatus = "";
+      try {
+        const res = await executeTrashEmptyFoldersLive({
+          apiBase,
+          selectedFolders,
+          protectedFolders,
+          quarantineFolderId,
+          quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+          controller: activeActionController,
+          onStatus: (msg) => {
+            ui.setStatus(msg);
+            ui.setEmptyFoldersProgress({
+              foldersChecked: emptyScanNodes.length,
+              emptyFound: emptyScanCandidates.length,
+              statusNote: msg,
+            });
+          },
+          onRetry({ attempt, maxRetries, delayMs, status }) {
+            ui.setStatus(
+              `Empty folder trash rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${delayMs}ms...`
+            );
+          },
+          onAuthPause({ message }) {
+            ui.showAuthPause(message);
+            ui.setStatus("Empty folder trash paused: waiting for refreshed PikPak session/captcha.");
+          },
+        });
+
+        ui.hideAuthPause();
+
+        if (res.trashedIds.length > 0) {
+          const trashedSet = new Set(res.trashedIds);
+          const trashedPathsLower = selectedFolders
+            .filter((f) => trashedSet.has(f.id))
+            .map((f) => normalizeFolderPath(f.path).toLowerCase())
+            .filter((p) => p && p !== "/");
+
+          emptyScanNodes = emptyScanNodes.filter((n) => {
+            if (trashedSet.has(n.id)) return false;
+            const p = normalizeFolderPath(n.path).toLowerCase();
+            return !trashedPathsLower.some((tp) => p === tp || p.startsWith(`${tp}/`));
+          });
+          for (const n of emptyScanNodes) {
+            if (Array.isArray(n.childFolderIds)) {
+              n.childFolderIds = n.childFolderIds.filter((cid) => !trashedSet.has(cid));
+            }
+          }
+          emptyScanCandidates = findEmptyFolderCandidates(emptyScanNodes, {
+            protectedFolders,
+            quarantineFolderId,
+            quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+          });
+          ui.setEmptyFoldersCandidates(emptyScanCandidates, { preserveSelection: true });
+        }
+
+        if (res.cancelled) {
+          finalStatus = `Empty folder cleanup cancelled. Trashed ${res.trashedIds.length} empty folder(s), skipped ${res.skippedCount} non-empty.`;
+        } else {
+          finalStatus = `Trashed ${res.trashedIds.length} empty folder(s), skipped ${res.skippedCount} non-empty.`;
+        }
+        ui.setEmptyFoldersProgress({
+          foldersChecked: emptyScanNodes.length,
+          emptyFound: emptyScanCandidates.length,
+          statusNote: finalStatus,
+        });
+        ui.setStatus(finalStatus);
+      } catch (err) {
+        finalStatus = `Empty folder cleanup failed: ${err && err.message ? err.message : String(err)}`;
+        ui.setStatus(finalStatus);
+      } finally {
+        activeActionController = null;
+        ui.setActionRunning(false);
+      }
+    }
+
     const ui = createShadowUI({
       doc: document,
       appOrigin: window.location.origin,
@@ -11207,6 +12266,11 @@
           activeCrawler.resume();
           ui.setScanState("running");
           ui.setStatus("Re-reading localStorage tokens and retrying scan...");
+        } else if (activeEmptyScanController) {
+          ui.hideAuthPause();
+          activeEmptyScanController.resume();
+          ui.setEmptyFoldersState("running");
+          ui.setStatus("Re-reading localStorage tokens and retrying empty folder scan...");
         } else if (activeActionController) {
           ui.hideAuthPause();
           activeActionController.resume();
@@ -11562,7 +12626,7 @@
 
         ui.openConfirmModal({
           title: "Confirm Quarantine Move",
-          summary: `Move ${lock.selectedCount} file(s) totaling ${formatByteSize(lock.totalBytes)} to folder "${DEFAULT_QUARANTINE_FOLDER_NAME}". An Undo receipt JSON will be saved to IndexedDB and downloaded for moved files.`,
+          summary: `Move ${lock.selectedCount} file(s) totaling ${formatByteSize(lock.totalBytes)} to folder "${DEFAULT_QUARANTINE_FOLDER_NAME}". An Undo receipt JSON will be saved to IndexedDB${autoDownloadReceipt ? " and downloaded" : ""} for moved files.`,
           proceedLabel: `Quarantine ${lock.selectedCount} File(s)`,
           proceedClass: "ppd-btn ppd-btn-warn",
           lockBlocked: !lock.ok,
@@ -11612,6 +12676,175 @@
         if (!latestReceipt) return;
         triggerJsonDownload(`${latestReceipt.receiptId}.json`, latestReceipt);
         ui.setStatus(`Downloaded receipt ${latestReceipt.receiptId}.json.`);
+      },
+      onAutoDownloadReceiptChange(enabled) {
+        autoDownloadReceipt = Boolean(enabled);
+        ui.setStatus(
+          autoDownloadReceipt
+            ? "Auto-download Receipt JSON enabled."
+            : "Auto-download Receipt JSON disabled (receipts are still saved to IndexedDB)."
+        );
+      },
+      async onStartEmptyFoldersScan({ scope, folderId, concurrency, delayMs }) {
+        if (activeCrawler || activeActionController || activeEmptyScanController) return;
+
+        const resolvedFolderId =
+          scope === "full"
+            ? ""
+            : folderId || (scope === "current" ? detectCurrentFolderId(window.location) : "");
+
+        if (scope === "selected" && !resolvedFolderId) {
+          ui.setStatus("Enter a Folder ID for Selected Folder empty-folder scan.");
+          return;
+        }
+
+        emptyScanNodes = [];
+        emptyScanCandidates = [];
+        activeEmptyScanController = createActionController();
+        ui.hideAuthPause();
+        ui.openEmptyFoldersModal();
+        ui.setEmptyFoldersCandidates([], { preserveSelection: false });
+        ui.setEmptyFoldersProgress({ foldersChecked: 0, emptyFound: 0, statusNote: "Scanning live..." });
+        ui.setEmptyFoldersState("running");
+        ui.setStatus(
+          scope === "full"
+            ? "Checking empty folders across Full Drive..."
+            : `Checking empty folders in ${scope} folder (${resolvedFolderId || "root"})...`
+        );
+
+        let finalNote = "";
+        try {
+          const nodes = await scanEmptyFoldersLive({
+            apiBase,
+            rootParentId: resolvedFolderId,
+            rootPath: resolvedFolderId ? `/${resolvedFolderId}` : "/",
+            concurrency,
+            delayMs,
+            controller: activeEmptyScanController,
+            onProgress({ foldersChecked }) {
+              ui.setEmptyFoldersProgress({
+                foldersChecked,
+                emptyFound: emptyScanCandidates.length,
+                statusNote: "Scanning live...",
+              });
+            },
+            onRetry({ attempt, maxRetries, delayMs: waitMs, status }) {
+              ui.setStatus(
+                `Empty folder scan rate limit/server error (HTTP ${status || "network"}). Retry ${attempt}/${maxRetries} in ${waitMs}ms...`
+              );
+            },
+            onAuthPause({ message }) {
+              ui.setEmptyFoldersState("paused-auth");
+              ui.showAuthPause(message);
+              ui.setStatus("Empty folder scan paused: waiting for refreshed PikPak session/captcha.");
+            },
+          });
+
+          emptyScanNodes = Array.isArray(nodes) ? nodes : [];
+          emptyScanCandidates = findEmptyFolderCandidates(emptyScanNodes, {
+            protectedFolders,
+            quarantineFolderId,
+            quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+          });
+
+          ui.hideAuthPause();
+          const wasCancelled = Boolean(nodes && nodes.cancelled);
+          ui.setEmptyFoldersState(wasCancelled ? "cancelled" : "completed");
+          ui.setEmptyFoldersCandidates(emptyScanCandidates, { preserveSelection: false });
+          finalNote = wasCancelled
+            ? `Scan cancelled (${emptyScanCandidates.length} empty found in completed folders).`
+            : `Scan complete.`;
+          ui.setEmptyFoldersProgress({
+            foldersChecked: emptyScanNodes.length,
+            emptyFound: emptyScanCandidates.length,
+            statusNote: finalNote,
+          });
+          ui.setStatus(
+            wasCancelled
+              ? `Empty folder scan cancelled after checking ${emptyScanNodes.length} folders (${emptyScanCandidates.length} empty found).`
+              : `Empty folder scan complete: checked ${emptyScanNodes.length} folders, found ${emptyScanCandidates.length} empty.`
+          );
+        } catch (err) {
+          ui.setEmptyFoldersState("error");
+          finalNote = `Scan failed: ${err && err.message ? err.message : String(err)}`;
+          ui.setEmptyFoldersProgress({
+            foldersChecked: emptyScanNodes.length,
+            emptyFound: emptyScanCandidates.length,
+            statusNote: finalNote,
+          });
+          ui.setStatus(`Empty folder scan failed: ${err && err.message ? err.message : String(err)}`);
+        } finally {
+          activeEmptyScanController = null;
+        }
+      },
+      onPauseEmptyFoldersScan() {
+        if (activeEmptyScanController) {
+          activeEmptyScanController.pause();
+          ui.setEmptyFoldersState("paused");
+          ui.setStatus("Empty folder scan paused.");
+        }
+      },
+      onResumeEmptyFoldersScan() {
+        if (activeEmptyScanController) {
+          ui.hideAuthPause();
+          activeEmptyScanController.resume();
+          ui.setEmptyFoldersState("running");
+          ui.setStatus("Resuming empty folder scan...");
+        }
+      },
+      onCancelEmptyFoldersScan() {
+        if (activeEmptyScanController) {
+          ui.hideAuthPause();
+          activeEmptyScanController.cancel();
+          ui.setStatus("Cancelling empty folder scan...");
+        }
+      },
+      async onProtectEmptyFolder(folderPath) {
+        const clean = normalizeProtectedFolderPrefix(folderPath);
+        if (!clean) return;
+        const next = normalizeProtectedFolders([...protectedFolders, clean]);
+        try {
+          protectedFolders = await cacheDb.setProtectedFolders(next);
+          applyDismissedAndProtectedView();
+          renderReviewState(ui);
+          emptyScanCandidates = findEmptyFolderCandidates(emptyScanNodes, {
+            protectedFolders,
+            quarantineFolderId,
+            quarantineFolderName: DEFAULT_QUARANTINE_FOLDER_NAME,
+          });
+          ui.setEmptyFoldersCandidates(emptyScanCandidates, { preserveSelection: true });
+          ui.setEmptyFoldersProgress({
+            foldersChecked: emptyScanNodes.length,
+            emptyFound: emptyScanCandidates.length,
+            statusNote: `Protected ${clean}`,
+          });
+          ui.setStatus(`Protected folder added: ${clean} (excluded from empty-folder cleanup).`);
+        } catch (err) {
+          ui.setStatus(`Failed to protect folder: ${err.message}`);
+        }
+      },
+      onRequestTrashEmptyFolders(selectedFolders) {
+        if (!Array.isArray(selectedFolders) || selectedFolders.length === 0) return;
+        const sample = selectedFolders
+          .slice(0, 5)
+          .map((f) => f.path)
+          .join(", ");
+        const more = selectedFolders.length > 5 ? ` (+${selectedFolders.length - 5} more)` : "";
+        ui.openConfirmModal({
+          title: "Confirm Trash Empty Folders",
+          summary: `Move ${selectedFolders.length} selected empty folder(s) to PikPak Trash (recoverable from Trash): ${sample}${more}.`,
+          extraNote:
+            "Each selected folder will be re-verified live via PikPak API immediately before trashing (including recursive check for empty folder trees). Any folder that is no longer empty or became protected will be skipped.",
+          proceedLabel: `Trash ${selectedFolders.length} Empty Folder(s)`,
+          proceedClass: "ppd-btn ppd-btn-danger",
+          onConfirm: () => executeTrashEmptyFolders(ui, selectedFolders),
+        });
+      },
+      onCloseEmptyFolders() {
+        if (activeEmptyScanController) {
+          ui.hideAuthPause();
+          activeEmptyScanController.cancel();
+        }
       },
       onPauseAction() {
         if (activeActionController && !actionUserPaused) {

@@ -18,6 +18,7 @@ import {
   buildFolderMergePlan,
   areFolderMergePlansEqual,
   buildBatchExactBPlan,
+  findEmptyFolderCandidates,
 } from "../src/dedupe-folders.js";
 import {
   detectDuplicateGroups,
@@ -47,6 +48,7 @@ import {
   isFolderLiveEmpty,
   findEmptyFolderIds,
   listFolderChildrenLive,
+  scanEmptyFoldersLive,
   batchMoveFiles,
   undoMoveReceipt,
   createActionController,
@@ -57,7 +59,9 @@ import {
   validateTrashFolderTarget,
   executeFolderMergeLive,
   executeBatchExactBLive,
+  executeTrashEmptyFoldersLive,
 } from "../src/main.js";
+import { createShadowUI } from "../src/ui-shadow.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -360,12 +364,12 @@ test("sliceGroupWindow paginates 10,000+ groups cleanly with default pageSize 40
   assert.equal(emptyWin.hasNext, false);
 });
 
-test("final v2.3.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
+test("final v2.4.0 bundle passes static security audit (version, GET-only anonymous GM_xmlhttpRequest, zero innerHTML, zero batchDelete, PikPak-only URLs)", () => {
   const distPath = path.join(rootDir, "dist", "pikpak-dedupe-helper.user.js");
   assert.ok(fs.existsSync(distPath), "dist/pikpak-dedupe-helper.user.js must exist");
   const distSrc = fs.readFileSync(distPath, "utf8");
 
-  assert.match(distSrc, /^\/\/ @version\s+2\.3\.0$/m);
+  assert.match(distSrc, /^\/\/ @version\s+2\.4\.0$/m);
   assert.match(distSrc, /^\/\/ @grant\s+GM_xmlhttpRequest$/m);
   assert.match(distSrc, /^\/\/ @connect\s+\*$/m);
   assert.doesNotMatch(distSrc, /innerHTML/);
@@ -2565,4 +2569,354 @@ test("v2.3.0 Live Mode 1 (merge) processes multiple pairs sequentially into ONE 
     partialReceipt.items.map((i) => i.id),
     ["cb1"]
   );
+});
+
+test("v2.4.0 findEmptyFolderCandidates detects leaf & subtree empty folders, flags isTopmostEmpty, and excludes root/quarantine/protected/non-empty trees", () => {
+  const nodes = [
+    { id: "", parentId: "", path: "/", directFileCount: 0, childFolderIds: ["f_leaf", "f_tree", "f_has_file", "f_prot_parent", "f_quar"] },
+    { id: "f_leaf", parentId: "", path: "/EmptyLeaf", directFileCount: 0, childFolderIds: [] },
+    { id: "f_tree", parentId: "", path: "/EmptyTree", directFileCount: 0, childFolderIds: ["f_sub1"] },
+    { id: "f_sub1", parentId: "f_tree", path: "/EmptyTree/Sub1", directFileCount: 0, childFolderIds: ["f_sub2"] },
+    { id: "f_sub2", parentId: "f_sub1", path: "/EmptyTree/Sub1/Sub2", directFileCount: 0, childFolderIds: [] },
+    { id: "f_has_file", parentId: "", path: "/WithFile", directFileCount: 0, childFolderIds: ["f_child_file", "f_child_empty"] },
+    { id: "f_child_file", parentId: "f_has_file", path: "/WithFile/Busy", directFileCount: 1, childFolderIds: [] },
+    { id: "f_child_empty", parentId: "f_has_file", path: "/WithFile/EmptyChild", directFileCount: 0, childFolderIds: [] },
+    { id: "f_prot_parent", parentId: "", path: "/ProtParent", directFileCount: 0, childFolderIds: ["f_prot_child"] },
+    { id: "f_prot_child", parentId: "f_prot_parent", path: "/ProtParent/Keep", directFileCount: 0, childFolderIds: [] },
+    { id: "f_quar", parentId: "", path: "/_Duplicates_Review", directFileCount: 0, childFolderIds: [] },
+  ];
+
+  const candidates = findEmptyFolderCandidates(nodes, {
+    protectedFolders: ["/ProtParent/Keep"],
+    quarantineFolderId: "f_quar",
+    quarantineFolderName: "_Duplicates_Review",
+  });
+
+  const byId = new Map(candidates.map((c) => [c.id, c]));
+
+  // Excluded: root, quarantine, protected child, parent of protected child, folder containing busy child
+  assert.equal(byId.has(""), false);
+  assert.equal(byId.has("f_quar"), false);
+  assert.equal(byId.has("f_prot_child"), false);
+  assert.equal(byId.has("f_prot_parent"), false);
+  assert.equal(byId.has("f_has_file"), false);
+  assert.equal(byId.has("f_child_file"), false);
+
+  // Included leaf & subtree with accurate isTopmostEmpty and emptySubfolderCount
+  assert.equal(byId.get("f_leaf")?.emptyKind, "leaf");
+  assert.equal(byId.get("f_leaf")?.isTopmostEmpty, true);
+  assert.equal(byId.get("f_leaf")?.emptySubfolderCount, 0);
+
+  assert.equal(byId.get("f_tree")?.emptyKind, "subtree");
+  assert.equal(byId.get("f_tree")?.isTopmostEmpty, true);
+  assert.equal(byId.get("f_tree")?.emptySubfolderCount, 2);
+
+  assert.equal(byId.get("f_sub1")?.emptyKind, "subtree");
+  assert.equal(byId.get("f_sub1")?.isTopmostEmpty, false);
+  assert.equal(byId.get("f_sub1")?.emptySubfolderCount, 1);
+
+  assert.equal(byId.get("f_sub2")?.emptyKind, "leaf");
+  assert.equal(byId.get("f_sub2")?.isTopmostEmpty, false);
+
+  assert.equal(byId.get("f_child_empty")?.emptyKind, "leaf");
+  assert.equal(byId.get("f_child_empty")?.isTopmostEmpty, true);
+
+  // Sorted: topmost empty folders first, then path order
+  const topmost = candidates.filter((c) => c.isTopmostEmpty);
+  assert.deepEqual(
+    topmost.map((c) => c.path),
+    ["/EmptyLeaf", "/EmptyTree", "/WithFile/EmptyChild"]
+  );
+  assert.equal(candidates[0].isTopmostEmpty, true);
+  assert.equal(candidates[candidates.length - 1].isTopmostEmpty, false);
+});
+
+test("v2.4.0 scanEmptyFoldersLive counts non-complete (trashed:false) items as non-empty and supports Cancel", async () => {
+  const apiBase = "https://api-drive.mypikpak.com";
+  const mockStorage = {
+    length: 1,
+    key: (i) => (i === 0 ? "credentials_test" : null),
+    getItem: (k) => (k === "credentials_test" ? JSON.stringify({ access_token: "tok_v24" }) : null),
+  };
+
+  const tree = new Map([
+    [
+      "",
+      [
+        { id: "f_pending", name: "PendingDir", kind: "drive#folder", trashed: false },
+        { id: "f_empty", name: "EmptyDir", kind: "drive#folder", trashed: false },
+      ],
+    ],
+    [
+      "f_pending",
+      [
+        // Pending/downloading item (NOT PHASE_TYPE_COMPLETE) must still count as non-empty!
+        { id: "dl_1", name: "movie.part", kind: "drive#file", phase: "PHASE_TYPE_RUNNING", trashed: false },
+      ],
+    ],
+    ["f_empty", []],
+  ]);
+
+  const seenUrls = [];
+  const fetchFn = async (url) => {
+    seenUrls.push(String(url));
+    const parsed = new URL(url);
+    const parentId = parsed.searchParams.get("parent_id") || "";
+    // Verify filters does NOT include PHASE_TYPE_COMPLETE
+    const filters = JSON.parse(parsed.searchParams.get("filters") || "{}");
+    assert.deepEqual(filters, { trashed: { eq: false } });
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      async json() {
+        return { files: tree.get(parentId) || [], next_page_token: "" };
+      },
+    };
+  };
+
+  const nodes = await scanEmptyFoldersLive({
+    apiBase,
+    rootParentId: "",
+    rootPath: "/",
+    concurrency: 2,
+    delayMs: 0,
+    jitterMs: 0,
+    fetchFn,
+    getLocalStorage: () => mockStorage,
+    getSessionStorage: () => null,
+    sleepFn: async () => {},
+  });
+
+  assert.equal(Array.isArray(nodes), true);
+  assert.equal(nodes.cancelled, false);
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get("f_pending")?.directFileCount, 1);
+  assert.equal(byId.get("f_empty")?.directFileCount, 0);
+
+  const candidates = findEmptyFolderCandidates(nodes);
+  assert.deepEqual(
+    candidates.map((c) => c.id),
+    ["f_empty"]
+  );
+
+  // Cancel test: cancel immediately on first folder progress
+  const cancelController = createActionController();
+  const cancelledNodes = await scanEmptyFoldersLive({
+    apiBase,
+    rootParentId: "",
+    rootPath: "/",
+    concurrency: 2,
+    delayMs: 0,
+    jitterMs: 0,
+    controller: cancelController,
+    fetchFn: async (url, init) => {
+      if (init?.signal?.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      cancelController.cancel();
+      return fetchFn(url);
+    },
+    getLocalStorage: () => mockStorage,
+    getSessionStorage: () => null,
+    sleepFn: async () => {},
+  });
+  assert.equal(Array.isArray(cancelledNodes), true);
+  assert.equal(cancelledNodes.cancelled, true);
+  assert.ok(cancelledNodes.length < 3, "Cancelled scan should stop before visiting all folders");
+});
+
+test("v2.4.0 executeTrashEmptyFoldersLive re-verifies leaf & subtree folders live, skips non-empty/protected, and trashes verified empty folders", async () => {
+  const apiBase = "https://api-drive.mypikpak.com";
+  const mockStorage = {
+    length: 1,
+    key: (i) => (i === 0 ? "credentials_test" : null),
+    getItem: (k) => (k === "credentials_test" ? JSON.stringify({ access_token: "tok_v24" }) : null),
+  };
+
+  // Live state:
+  // - f_leaf_ok: still empty
+  // - f_leaf_busy: now has a new file!
+  // - f_tree_ok: empty parent with empty child f_tree_child
+  // - f_tree_busy: empty parent whose child now has a file!
+  // - f_prot: became protected
+  const liveTree = new Map([
+    ["f_leaf_ok", []],
+    ["f_leaf_busy", [{ id: "new1", name: "arrived.mp4", kind: "drive#file", trashed: false }]],
+    ["f_tree_ok", [{ id: "f_tree_child", name: "Child", kind: "drive#folder", trashed: false }]],
+    ["f_tree_child", []],
+    ["f_tree_busy", [{ id: "f_tree_busy_child", name: "BusyChild", kind: "drive#folder", trashed: false }]],
+    ["f_tree_busy_child", [{ id: "new2", name: "surprise.mp4", kind: "drive#file", trashed: false }]],
+    ["f_prot", []],
+  ]);
+
+  const trashedCalls = [];
+  const fetchFn = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes(":batchTrash")) {
+      const body = JSON.parse(init.body || "{}");
+      trashedCalls.push(body.ids || []);
+      return { ok: true, status: 200, headers: new Map(), async json() { return {}; } };
+    }
+    const parsed = new URL(u);
+    const parentId = parsed.searchParams.get("parent_id") || "";
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      async json() {
+        return { files: liveTree.get(parentId) || [], next_page_token: "" };
+      },
+    };
+  };
+
+  const res = await executeTrashEmptyFoldersLive({
+    apiBase,
+    selectedFolders: [
+      { id: "f_leaf_ok", path: "/LeafOk", emptyKind: "leaf" },
+      { id: "f_leaf_busy", path: "/LeafBusy", emptyKind: "leaf" },
+      { id: "f_tree_ok", path: "/TreeOk", emptyKind: "subtree" },
+      { id: "f_tree_busy", path: "/TreeBusy", emptyKind: "subtree" },
+      { id: "f_prot", path: "/KeepMe", emptyKind: "leaf" },
+    ],
+    protectedFolders: ["/KeepMe"],
+    fetchFn,
+    getLocalStorage: () => mockStorage,
+    getSessionStorage: () => null,
+    sleepFn: async () => {},
+  });
+
+  assert.equal(res.cancelled, false);
+  assert.deepEqual(res.trashedIds.sort(), ["f_leaf_ok", "f_tree_ok"]);
+  assert.equal(res.skippedCount, 3);
+  assert.deepEqual(res.skippedIds.sort(), ["f_leaf_busy", "f_prot", "f_tree_busy"]);
+  assert.deepEqual(trashedCalls, [["f_leaf_ok", "f_tree_ok"]]);
+});
+
+test("v2.4.0 Auto-download Receipt JSON defaults to OFF while manual Download Receipt works unconditionally", () => {
+  // Minimal mock DOM for createShadowUI
+  function makeNode(tag) {
+    const el = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      children: [],
+      childNodes: [],
+      style: {},
+      attributes: new Map(),
+      listeners: new Map(),
+      textContent: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      className: "",
+      classList: {
+        _set: new Set(),
+        add(...cls) { for (const c of cls) this._set.add(c); },
+        remove(...cls) { for (const c of cls) this._set.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (this._set.has(c)) this._set.delete(c);
+            else this._set.add(c);
+          } else if (force) {
+            this._set.add(c);
+          } else {
+            this._set.delete(c);
+          }
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      get firstChild() { return this.childNodes[0] || null; },
+      appendChild(child) {
+        if (child && child.tagName === "#FRAGMENT") {
+          for (const c of child.childNodes) this.appendChild(c);
+          return child;
+        }
+        this.childNodes.push(child);
+        if (child && child.tagName !== "#TEXT") this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const i = this.childNodes.indexOf(child);
+        if (i >= 0) this.childNodes.splice(i, 1);
+        const j = this.children.indexOf(child);
+        if (j >= 0) this.children.splice(j, 1);
+        return child;
+      },
+      setAttribute(k, v) { this.attributes.set(k, v); },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      dispatch(type) {
+        for (const fn of this.listeners.get(type) || []) fn({ target: this });
+      },
+      attachShadow() {
+        const sr = makeNode("#SHADOW");
+        this.shadowRoot = sr;
+        return sr;
+      },
+    };
+    return el;
+  }
+
+  const mockDoc = {
+    body: makeNode("body"),
+    createElement: (tag) => makeNode(tag),
+    createTextNode: (text) => ({ tagName: "#TEXT", textContent: String(text) }),
+    createDocumentFragment: () => makeNode("#FRAGMENT"),
+  };
+
+  let autoDownloadFlag = false;
+  let manualDownloads = 0;
+
+  const ui = createShadowUI({
+    doc: mockDoc,
+    appOrigin: "https://mypikpak.com",
+    onAutoDownloadReceiptChange(enabled) {
+      autoDownloadFlag = enabled;
+    },
+    onDownloadReceipt() {
+      manualDownloads += 1;
+    },
+  });
+
+  // Default OFF
+  assert.equal(ui.isAutoDownloadReceiptEnabled(), false);
+  assert.equal(autoDownloadFlag, false);
+
+  // Locate Download Receipt button and Auto-download checkbox in shadow tree
+  const allNodes = [];
+  (function walk(node) {
+    if (!node) return;
+    allNodes.push(node);
+    for (const c of node.childNodes || []) walk(c);
+  })(ui.shadow);
+
+  const downloadBtn = allNodes.find(
+    (n) => n.tagName === "BUTTON" && n.textContent === "Download Receipt"
+  );
+  assert.ok(downloadBtn, "Expected Download Receipt button");
+
+  const autoLabel = allNodes.find(
+    (n) =>
+      n.tagName === "LABEL" &&
+      (n.childNodes || []).some((c) => c.textContent === "Auto-download Receipt JSON")
+  );
+  assert.ok(autoLabel, "Expected Auto-download Receipt JSON label");
+  const autoCheckbox = autoLabel.childNodes.find((c) => c.tagName === "INPUT");
+  assert.ok(autoCheckbox, "Expected Auto-download Receipt JSON checkbox");
+  assert.equal(autoCheckbox.checked, false);
+
+  // Manual Download Receipt still works when auto-download is OFF
+  ui.setLatestReceipt({ receiptId: "rcpt_1", items: [{ id: "f1" }] });
+  assert.equal(downloadBtn.disabled, false);
+  downloadBtn.dispatch("click");
+  assert.equal(manualDownloads, 1);
+
+  // Enabling auto-download updates flag
+  autoCheckbox.checked = true;
+  autoCheckbox.dispatch("change");
+  assert.equal(ui.isAutoDownloadReceiptEnabled(), true);
+  assert.equal(autoDownloadFlag, true);
 });

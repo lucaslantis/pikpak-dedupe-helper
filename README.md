@@ -1,13 +1,13 @@
-# PikPak Smart Video Deduplicator (`v2.3.0`)
+# PikPak Smart Video Deduplicator (`v2.4.0`)
 
-A Tampermonkey userscript for PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`) that scans your drive into a local IndexedDB cache, detects duplicate videos across **4 matching tiers + Folder-Level Overlap**, protects whitelisted folders, previews videos inline, and safely cleans up confirmed duplicates via **Folder Merge**, **Batch Clean 100% Folder B**, **Quarantine + 1-Click Undo**, or **Move to Trash**.
+A Tampermonkey userscript for PikPak Web (`mypikpak.com`, `mypikpak.net`, `pikpak.me`) that scans your drive into a local IndexedDB cache, detects duplicate videos across **4 matching tiers + Folder-Level Overlap**, scans & cleans **Empty Folders** live, protects whitelisted folders, previews videos inline, and safely cleans up confirmed duplicates via **Folder Merge**, **Batch Clean 100% Folder B**, **Quarantine + 1-Click Undo**, or **Move to Trash**.
 
-> **Install target (v2.3.0)**: [`dist/pikpak-dedupe-helper.user.js`](dist/pikpak-dedupe-helper.user.js)  
+> **Install target (v2.4.0)**: [`dist/pikpak-dedupe-helper.user.js`](dist/pikpak-dedupe-helper.user.js)  
 > *(The legacy v1 script remains preserved untouched at `pikpak-dedupe-helper.user.js`.)*
 
 ---
 
-## Install (`v2.3.0`)
+## Install (`v2.4.0`)
 
 1. Install the **Tampermonkey** browser extension.
 2. Open Tampermonkey Dashboard → **Create a new script**.
@@ -38,9 +38,10 @@ Large libraries (10,000+ files/groups) are automatically paginated into **40-gro
 - **Smart Keep-1 Selector**: Defaults to Tier 1 Exact matches (`Keep Largest`, `Keep Oldest`, `Keep Newest`, `Keep Shortest Path`, `Keep Preferred Folder`). Fuzzy tiers are only auto-selected if you explicitly switch to that tab and click **Auto-Select Active Tab**.
 - **Quarantine (`/_Duplicates_Review/`) + 1-Click Undo**:
   1. Click **Quarantine (`_Duplicates_Review`)** to move selected files into a root `/_Duplicates_Review` folder via chunked `batchMove` (50 IDs/chunk with 429/5xx exponential backoff).
-  2. Every move saves a progressive **Move Receipt** in IndexedDB (`receipts` store) and downloads a backup `move_<timestamp>.json` receipt recording each file's `original_parent_id` and `original_path`.
+  2. Every move saves a progressive **Move Receipt** in IndexedDB (`receipts` store) recording each file's `original_parent_id` and `original_path`. Automatic `move_<timestamp>.json` download is opt-in via **Auto-download Receipt JSON** (OFF by default); the manual **Download Receipt** button works anytime.
   3. Quarantined files are automatically excluded from duplicate detection until reviewed.
   4. Click **1-Click Undo Move** anytime to restore quarantined files back to their original folders (HTTP 404 deleted-folder resilient).
+- **Check Empty Folders (Live Scanner & Cleaner)**: Click **Check Empty Folders** in the Scan/Tools bar to live-scan the selected scope (`filters={"trashed":{"eq":false}}`, counting pending/downloading items as non-empty). Detects leaf empty folders and empty folder trees (`Topmost empty folders only` ON by default), excludes root/quarantine/protected folders and any folder containing a protected subfolder, supports per-row **Protect**, and live-verifies every selected folder (including recursive subtree checks) immediately before moving to PikPak Trash.
 - **Move to Trash**: Moves confirmed duplicates to PikPak Trash (`POST /drive/v1/files:batchTrash`, 50 IDs/chunk, recoverable from Trash).
 - **Quick Video Preview**: Click any thumbnail or **Preview** button to fetch an on-demand signed HTTPS stream via `GET /drive/v1/files/<id>` inside the modal (with a **Retry Stream** button if a signed link expires or fails to play).
 

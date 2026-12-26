@@ -854,3 +854,143 @@ export function buildBatchExactBPlan(
     totalBytes,
   };
 }
+
+/**
+ * Pure bottom-up empty folder analyzer.
+ * A folder is empty ONLY if:
+ * - directFileCount === 0
+ * - NOT root ("" or "/")
+ * - NOT quarantine (by ID or path)
+ * - NOT protected (isPathProtected)
+ * - ALL of its childFolderIds exist in folderNodes and are also empty
+ *   (any folder containing a file, unvisited child, protected subfolder, or quarantine subfolder is NEVER empty).
+ * Tags each empty folder with:
+ * - emptyKind: "leaf" (0 subfolders) | "subtree" (emptySubfolderCount empty subfolders, 0 files)
+ * - emptySubfolderCount: total count of empty descendant folders
+ * - isTopmostEmpty: true when its parent is NOT empty
+ * Returns sorted candidates (topmost empty folders first, then path order).
+ */
+export function findEmptyFolderCandidates(
+  folderNodes,
+  {
+    protectedFolders = [],
+    quarantineFolderId = "",
+    quarantineFolderName = "_Duplicates_Review",
+  } = {}
+) {
+  const cleanQuarantineId =
+    typeof quarantineFolderId === "string" ? quarantineFolderId.trim() : "";
+  const quarantinePrefix = normalizeProtectedFolderPrefix(
+    quarantineFolderName || "_Duplicates_Review"
+  );
+
+  const nodeMap = new Map();
+  for (const raw of Array.isArray(folderNodes) ? folderNodes : []) {
+    if (!raw || typeof raw !== "object") continue;
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    const parentId = typeof raw.parentId === "string" ? raw.parentId.trim() : "";
+    const normPath = normalizeFolderPath(raw.path);
+    const directFileCount = Number(raw.directFileCount);
+    const safeFileCount = Number.isFinite(directFileCount) && directFileCount >= 0 ? directFileCount : 1;
+
+    const childFolderIds = [];
+    const seenChild = new Set();
+    for (const cid of Array.isArray(raw.childFolderIds) ? raw.childFolderIds : []) {
+      const cleanCid = typeof cid === "string" ? cid.trim() : "";
+      if (!cleanCid || seenChild.has(cleanCid)) continue;
+      seenChild.add(cleanCid);
+      childFolderIds.push(cleanCid);
+    }
+
+    nodeMap.set(id, {
+      id,
+      parentId,
+      path: normPath || "/",
+      directFileCount: safeFileCount,
+      childFolderIds,
+    });
+  }
+
+  const memo = new Map();
+  const visiting = new Set();
+
+  function evaluateNode(id) {
+    if (memo.has(id)) return memo.get(id);
+    const node = nodeMap.get(id);
+    if (!node) {
+      return { empty: false, emptySubfolderCount: 0 };
+    }
+    if (visiting.has(id)) {
+      return { empty: false, emptySubfolderCount: 0 };
+    }
+
+    const isRoot = !node.id || !node.path || node.path === "/";
+    const isQuarantine =
+      (cleanQuarantineId && node.id === cleanQuarantineId) ||
+      (quarantinePrefix && isPathProtected(node.path, [quarantinePrefix]));
+    const isProtected = isPathProtected(node.path, protectedFolders);
+
+    if (isRoot || isQuarantine || isProtected || node.directFileCount > 0) {
+      const res = { empty: false, emptySubfolderCount: 0 };
+      memo.set(id, res);
+      return res;
+    }
+
+    visiting.add(id);
+    let emptySubfolderCount = 0;
+    let allChildrenEmpty = true;
+
+    for (const childId of node.childFolderIds) {
+      if (!nodeMap.has(childId)) {
+        allChildrenEmpty = false;
+        break;
+      }
+      const childRes = evaluateNode(childId);
+      if (!childRes.empty) {
+        allChildrenEmpty = false;
+        break;
+      }
+      emptySubfolderCount += 1 + childRes.emptySubfolderCount;
+    }
+
+    visiting.delete(id);
+    const res = allChildrenEmpty
+      ? { empty: true, emptySubfolderCount }
+      : { empty: false, emptySubfolderCount: 0 };
+    memo.set(id, res);
+    return res;
+  }
+
+  for (const id of nodeMap.keys()) {
+    evaluateNode(id);
+  }
+
+  const candidates = [];
+  for (const node of nodeMap.values()) {
+    const res = memo.get(node.id);
+    if (!res || !res.empty) continue;
+    const parentRes = node.parentId ? memo.get(node.parentId) : null;
+    const isTopmostEmpty = !(parentRes && parentRes.empty);
+    const emptyKind = res.emptySubfolderCount === 0 ? "leaf" : "subtree";
+
+    candidates.push({
+      id: node.id,
+      parentId: node.parentId,
+      path: node.path,
+      directFileCount: 0,
+      childFolderIds: node.childFolderIds.slice(),
+      emptyKind,
+      emptySubfolderCount: res.emptySubfolderCount,
+      isTopmostEmpty,
+    });
+  }
+
+  candidates.sort(
+    (a, b) =>
+      (b.isTopmostEmpty ? 1 : 0) - (a.isTopmostEmpty ? 1 : 0) ||
+      a.path.localeCompare(b.path) ||
+      a.id.localeCompare(b.id)
+  );
+
+  return candidates;
+}
